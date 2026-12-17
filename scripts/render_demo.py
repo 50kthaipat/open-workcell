@@ -26,13 +26,92 @@ from open_workcell.vision import (
 )
 
 
-def _render_overview_frame(
-    renderer: mujoco.Renderer,
-    data: mujoco.MjData,
-    cam: mujoco.MjvCamera,
+def _annotate_frame(
+    rgb: np.ndarray,
+    inset_rgb: np.ndarray,
+    label: str,
+    verdict: InspectionVerdict,
+    phase: PickAndPlacePhase,
+    line_state: LineState,
 ) -> np.ndarray:
-    renderer.update_scene(data, camera=cam)
-    return renderer.render().copy()
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    inset_bgr = cv2.cvtColor(inset_rgb, cv2.COLOR_RGB2BGR)
+    bgr[12:144, 452:628] = inset_bgr
+    cv2.rectangle(bgr, (452, 12), (628, 144), (56, 189, 248), 2)
+
+    badge_color = (34, 197, 94) if verdict == InspectionVerdict.PASS else (68, 68, 239)
+    cv2.rectangle(bgr, (0, 0), (430, 74), (15, 23, 42), -1)
+    cv2.putText(
+        bgr,
+        f"{label} | {verdict.value}",
+        (12, 26),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        badge_color,
+        2,
+    )
+    cv2.putText(
+        bgr,
+        f"PHASE: {phase.value} | STATE: {line_state.value}",
+        (12, 54),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (226, 232, 240),
+        1,
+    )
+    return bgr
+
+
+def _render_cycle_frames(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    cfg: WorkcellConfig,
+    sim: ConveyorLineSimulator,
+    ctrl: PickAndPlaceController,
+    cal: CameraCalibration,
+    inspector: AoiInspector,
+    renderer: mujoco.Renderer,
+    cam: mujoco.MjvCamera,
+    tmp_dir: Path,
+    start_idx: int,
+    label: str,
+    defect: InspectionVerdict | None,
+) -> int:
+    reset_workcell_to_home(model, data, cfg)
+    for _ in range(40):
+        mujoco.mj_step(model, data)
+
+    overhead = capture_overhead_frame(model, data, width=cal.width, height=cal.height)
+    if defect is not None:
+        overhead = inject_synthetic_defect(overhead, defect)
+
+    inspection = inspector.inspect(overhead, workpiece_id="wp-demo")
+    verdict = inspection.workpiece.verdict
+    sim.record_inspection(verdict)
+    inset = cv2.resize(inspection.annotated_rgb, (176, 132))
+
+    ctrl.start(data, verdict)
+    frame_idx = start_idx
+    for step in range(3000):
+        phase = ctrl.run_step(data)
+        if step % 28 == 0 or phase == PickAndPlacePhase.DONE:
+            renderer.update_scene(data, camera=cam)
+            bgr = _annotate_frame(
+                renderer.render().copy(),
+                inset,
+                label,
+                verdict,
+                phase,
+                sim.state,
+            )
+            cv2.imwrite(str(tmp_dir / f"frame_{frame_idx:04d}.png"), bgr)
+            frame_idx += 1
+
+        if phase == PickAndPlacePhase.DONE:
+            for _ in range(120):
+                ctrl.run_step(data)
+            break
+    return frame_idx
 
 
 def render_demo(out_gif: Path = Path("docs/demo.gif")) -> None:
@@ -55,63 +134,26 @@ def render_demo(out_gif: Path = Path("docs/demo.gif")) -> None:
     frame_idx = 0
     try:
         with mujoco.Renderer(model, height=480, width=640) as renderer:
-            cycles = [
+            cycles = (
                 ("CYCLE 1: NOMINAL PART", None),
                 ("CYCLE 2: SCRATCH DEFECT", InspectionVerdict.REJECT_SCRATCH),
-            ]
+            )
             for label, defect in cycles:
-                reset_workcell_to_home(model, data, cfg)
-                for _ in range(40):
-                    mujoco.mj_step(model, data)
-
-                overhead = capture_overhead_frame(model, data, width=cal.width, height=cal.height)
-                if defect is not None:
-                    overhead = inject_synthetic_defect(overhead, defect)
-                inspection = inspector.inspect(overhead, workpiece_id="wp-demo")
-                verdict = inspection.workpiece.verdict
-                sim.record_inspection(verdict)
-                inset = cv2.resize(inspection.annotated_rgb, (176, 132))
-
-                ctrl.start(data, verdict)
-                step = 0
-                while True:
-                    phase = ctrl.run_step(data)
-                    if step % 28 == 0 or phase == PickAndPlacePhase.DONE:
-                        rgb = _render_overview_frame(renderer, data, cam)
-                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                        inset_bgr = cv2.cvtColor(inset, cv2.COLOR_RGB2BGR)
-                        bgr[12:144, 452:628] = inset_bgr
-                        cv2.rectangle(bgr, (452, 12), (628, 144), (56, 189, 248), 2)
-
-                        cv2.rectangle(bgr, (0, 0), (430, 74), (15, 23, 42), -1)
-                        cv2.putText(
-                            bgr,
-                            f"{label} | {verdict.value}",
-                            (12, 26),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.58,
-                            (34, 197, 94)
-                            if verdict == InspectionVerdict.PASS
-                            else (68, 68, 239),
-                            2,
-                        )
-                        cv2.putText(
-                            bgr,
-                            f"PHASE: {phase.value} | STATE: {sim.state.value}",
-                            (12, 54),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.50,
-                            (226, 232, 240),
-                            1,
-                        )
-                        cv2.imwrite(str(tmp_dir / f"frame_{frame_idx:04d}.png"), bgr)
-                        frame_idx += 1
-
-                    step += 1
-                    if phase == PickAndPlacePhase.DONE or step >= 3000:
-                        for _ in range(120):
-                            ctrl.run_step(data)
-                        break
+                frame_idx = _render_cycle_frames(
+                    model,
+                    data,
+                    cfg,
+                    sim,
+                    ctrl,
+                    cal,
+                    inspector,
+                    renderer,
+                    cam,
+                    tmp_dir,
+                    frame_idx,
+                    label,
+                    defect,
+                )
 
         ffmpeg_cmd = [
             "ffmpeg",
