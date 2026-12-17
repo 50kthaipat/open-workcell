@@ -13,13 +13,15 @@ ENV MUJOCO_GL=osmesa
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app/src
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.txt
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.lock
 
 COPY --chown=appuser:appuser src ./src
 
 USER appuser
 
-EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["python", "-c", "import open_workcell; print(open_workcell.__version__)"]
 
-CMD ["uvicorn", "open_workcell.ui.app:app", "--host", "0.0.0.0", "--port", "8000"]
+ENTRYPOINT ["python", "-m", "open_workcell.cli.main"]
+CMD ["doctor", "--json"]

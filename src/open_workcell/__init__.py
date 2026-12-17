@@ -1,3 +1,3 @@
-"""Open Workcell industrial automation and robotics suite."""
+"""Open Workcell v2: coupled MuJoCo physics and industrial OT/IIoT digital twin."""
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"
