@@ -31,8 +31,11 @@ _REQUIRED_MODULES: tuple[str, ...] = (
 
 def _check_port_free(port: int, host: str = "127.0.0.1") -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.2)
-        return sock.connect_ex((host, port)) != 0
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+        return True
 
 
 def run_doctor_checks() -> dict[str, Any]:
@@ -41,7 +44,7 @@ def run_doctor_checks() -> dict[str, Any]:
         try:
             importlib.import_module(mod)
             modules[mod] = True
-        except ImportError:
+        except (ImportError, OSError):
             modules[mod] = False
 
     ports = {
@@ -81,6 +84,9 @@ def doctor(
         for name, present in report["modules"].items():
             mark = "OK" if present else "MISSING"
             typer.echo(f"  module {name}: {mark}")
+        for port_name, free in report["ports_available"].items():
+            state = "FREE" if free else "IN_USE"
+            typer.echo(f"  port {port_name}: {state}")
     if not report["ok"]:
         raise typer.Exit(code=1)
 
