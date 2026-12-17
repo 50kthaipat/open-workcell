@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,38 +85,42 @@ class SqliteTelemetryBuffer:
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
+        self._lock = threading.RLock()
         if self._db_path != ":memory:" and not self._db_path.startswith("file:"):
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path)
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS telemetry_buffer (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic TEXT NOT NULL,
-                payload TEXT NOT NULL
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_buffer (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        self._conn.commit()
+            self._conn.commit()
 
     def enqueue(self, telemetry: LineTelemetry, topic: str = "open_workcell/telemetry") -> int:
         payload = telemetry.model_dump_json()
-        cursor = self._conn.execute(
-            "INSERT INTO telemetry_buffer (topic, payload) VALUES (?, ?)",
-            (topic, payload),
-        )
-        self._conn.commit()
-        return int(cursor.lastrowid)
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO telemetry_buffer (topic, payload) VALUES (?, ?)",
+                (topic, payload),
+            )
+            self._conn.commit()
+            return int(cursor.lastrowid)
 
     def peek_batch(self, limit: int = 50) -> list[BufferedTelemetry]:
         if limit < 0:
             raise ValueError("limit must be non-negative")
         if limit == 0:
             return []
-        rows = self._conn.execute(
-            "SELECT id, topic, payload FROM telemetry_buffer ORDER BY id ASC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, topic, payload FROM telemetry_buffer ORDER BY id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [
             BufferedTelemetry(
                 id=row_id,
@@ -129,19 +134,22 @@ class SqliteTelemetryBuffer:
         if not record_ids:
             return 0
         placeholders = ",".join("?" for _ in record_ids)
-        cursor = self._conn.execute(
-            f"DELETE FROM telemetry_buffer WHERE id IN ({placeholders})",
-            tuple(record_ids),
-        )
-        self._conn.commit()
-        return cursor.rowcount
+        with self._lock:
+            cursor = self._conn.execute(
+                f"DELETE FROM telemetry_buffer WHERE id IN ({placeholders})",
+                tuple(record_ids),
+            )
+            self._conn.commit()
+            return cursor.rowcount
 
     def pending_count(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) FROM telemetry_buffer").fetchone()
-        return int(row[0]) if row is not None else 0
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM telemetry_buffer").fetchone()
+            return int(row[0]) if row is not None else 0
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> SqliteTelemetryBuffer:
         return self
