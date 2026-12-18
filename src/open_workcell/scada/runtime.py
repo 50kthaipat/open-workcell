@@ -42,6 +42,7 @@ _LOGGER = logging.getLogger(__name__)
 _OVERVIEW_CAMERA_WIDTH = 640
 _OVERVIEW_CAMERA_HEIGHT = 360
 _JOG_DEADMAN_TIMEOUT_S = 0.15
+_CAMERA_CACHE_TTL_S = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +86,9 @@ class WorkcellStack:
         self._opcua: OpcUaOtServer | None = None
         self._scan_task: asyncio.Task[None] | None = None
         self._running = False
+        self._executors_shutdown = False
 
+        self._sim_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="workcell-sim")
         self._render_lock = threading.Lock()
         self._render_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mujoco-render"
@@ -106,16 +109,23 @@ class WorkcellStack:
         self._state_lock = threading.Lock()
         self._history: deque[dict[str, Any]] = deque(maxlen=300)
         self._last_aoi = AoiDetection(found=False, reason="standby")
-        self._alarm_acked = False
-        self._last_fault = FaultCode.NONE
+        self._acked_alarm_codes: set[str] = set()
         self._jog_deadman_active = False
         self._jog_deadman_deadline = 0.0
+        self._was_manual_jog = False
+        self._saved_auto_speed_mps: float | None = None
         self._modbus_bound_port: int | None = None
         self._opcua_endpoint: str | None = None
+        self._aoi_cache: tuple[float, bytes] = (0.0, b"")
+        self._overview_cache: tuple[float, bytes] = (0.0, b"")
 
     @property
     def config(self) -> StackConfig:
         return self._cfg
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
 
     @property
     def plant(self) -> PhysicsPlant:
@@ -133,28 +143,32 @@ class WorkcellStack:
         if self._running:
             return
         self._running = True
-        self._edge.start()
+        try:
+            self._edge.start()
 
-        if self._cfg.enable_ot_servers:
-            self._modbus = ModbusOtServer(
-                self._plc,
-                host=self._cfg.host,
-                port=self._cfg.modbus_port,
-                sync_interval_s=0.02,
-                drive_plc_scan=False,
-            )
-            self._modbus_bound_port = await self._modbus.start()
+            if self._cfg.enable_ot_servers:
+                self._modbus = ModbusOtServer(
+                    self._plc,
+                    host=self._cfg.host,
+                    port=self._cfg.modbus_port,
+                    sync_interval_s=0.02,
+                    drive_plc_scan=False,
+                )
+                self._modbus_bound_port = await self._modbus.start()
 
-            self._opcua = OpcUaOtServer(
-                self._plc,
-                host=self._cfg.host,
-                port=self._cfg.opcua_port,
-                sync_interval_s=0.05,
-                drive_plc_scan=False,
-            )
-            self._opcua_endpoint = await self._opcua.start()
+                self._opcua = OpcUaOtServer(
+                    self._plc,
+                    host=self._cfg.host,
+                    port=self._cfg.opcua_port,
+                    sync_interval_s=0.05,
+                    drive_plc_scan=False,
+                )
+                self._opcua_endpoint = await self._opcua.start()
 
-        self._scan_task = asyncio.create_task(self._scan_loop())
+            self._scan_task = asyncio.create_task(self._scan_loop())
+        except Exception:
+            await self.stop()
+            raise
 
     def _close_renderers_sync(self) -> None:
         with self._render_lock:
@@ -173,22 +187,32 @@ class WorkcellStack:
         if self._opcua is not None:
             await self._opcua.stop()
             self._opcua = None
+            self._opcua_endpoint = None
         if self._modbus is not None:
             await self._modbus.stop()
             self._modbus = None
+            self._modbus_bound_port = None
         self._edge.stop()
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._render_executor, self._close_renderers_sync)
-        self._render_executor.shutdown(wait=True)
+        if not self._executors_shutdown:
+            self._executors_shutdown = True
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(self._render_executor, self._close_renderers_sync)
+            self._render_executor.shutdown(wait=True)
+            self._sim_executor.shutdown(wait=True)
+
+    def _scan_step_sync(self) -> None:
+        self._enforce_jog_deadman()
+        snap = self._plc.scan_once(step_plant=True)
+        self._enforce_jog_deadman()
+        self._recycle_workpiece_if_past_end()
+        oee_snap, pdm_res = self._edge.process_snapshot(snap)
+        self._record_telemetry(snap, oee_snap.model_dump(), pdm_res.predictive_warning)
 
     async def _scan_loop(self) -> None:
+        loop = asyncio.get_running_loop()
         while self._running:
             try:
-                self._enforce_jog_deadman()
-                snap = self._plc.scan_once(step_plant=True)
-                self._recycle_workpiece_if_past_end()
-                oee_snap, pdm_res = self._edge.process_snapshot(snap)
-                self._record_telemetry(snap, oee_snap.model_dump(), pdm_res.predictive_warning)
+                await loop.run_in_executor(self._sim_executor, self._scan_step_sync)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -196,13 +220,35 @@ class WorkcellStack:
             await asyncio.sleep(self._cfg.scan_interval_s)
 
     def _enforce_jog_deadman(self) -> None:
+        now = time.monotonic()
+        in_manual = self._plc.state == LineState.MANUAL_JOG
+        restore_speed: float | None = None
+        force_manual_stop = False
+        exited_manual = False
+
         with self._state_lock:
-            expired = self._jog_deadman_active and time.monotonic() > self._jog_deadman_deadline
-            if expired:
+            if in_manual:
+                if not self._was_manual_jog:
+                    self._was_manual_jog = True
+                    self._saved_auto_speed_mps = self._plc.belt_speed_setpoint_mps
+                if (not self._jog_deadman_active) or (now > self._jog_deadman_deadline):
+                    self._jog_deadman_active = False
+                    force_manual_stop = True
+            elif self._was_manual_jog:
+                self._was_manual_jog = False
                 self._jog_deadman_active = False
-        if expired and self._plc.state == LineState.MANUAL_JOG:
+                restore_speed = self._saved_auto_speed_mps
+                self._saved_auto_speed_mps = None
+                exited_manual = True
+
+        if force_manual_stop:
             self._plc.set_conveyor_enable(False)
             self._plc.set_pusher_override(False)
+        elif exited_manual:
+            self._plc.set_pusher_override(False)
+            if restore_speed is not None:
+                self._plc.set_belt_speed_setpoint(restore_speed)
+            self._plc.set_conveyor_enable(True)
 
     def _recycle_workpiece_if_past_end(self) -> None:
         if self._plc.state != LineState.AUTO_RUN:
@@ -223,6 +269,16 @@ class WorkcellStack:
                 data.joint(workpiece_joint_name(0)).qvel[:] = 0.0
                 mujoco.mj_forward(model, data)
 
+    def _active_alarm_codes(self, snap: WorkcellSnapshot, pdm_warning: bool) -> set[str]:
+        codes: set[str] = set()
+        if snap.state == LineState.E_STOP:
+            codes.add("E_STOP_ACTIVE")
+        elif snap.fault != FaultCode.NONE:
+            codes.add(snap.fault.value)
+        if pdm_warning:
+            codes.add("PREDICTIVE_WARNING")
+        return codes
+
     def _record_telemetry(
         self,
         snap: WorkcellSnapshot,
@@ -240,11 +296,10 @@ class WorkcellStack:
             "oee": oee_dict.get("oee", 0.0),
             "pdm_warning": pdm_warning,
         }
+        active_codes = self._active_alarm_codes(snap, pdm_warning)
         with self._state_lock:
             self._history.append(point)
-            if snap.fault != self._last_fault:
-                self._last_fault = snap.fault
-                self._alarm_acked = False
+            self._acked_alarm_codes.intersection_update(active_codes)
 
     def submit_operator_command(
         self,
@@ -256,10 +311,6 @@ class WorkcellStack:
             return False
         if belt_speed_sp_mps is not None and not math.isfinite(belt_speed_sp_mps):
             return False
-        if command == StationCommand.ENTER_MANUAL_JOG:
-            self._plc.set_conveyor_enable(False)
-        elif command in (StationCommand.START, StationCommand.RESUME):
-            self._plc.set_conveyor_enable(True)
         try:
             self._plc.bus.submit_command(
                 ControlCommand(
@@ -284,6 +335,9 @@ class WorkcellStack:
         if self._plc.state != LineState.MANUAL_JOG:
             return False
         with self._state_lock:
+            if not self._was_manual_jog:
+                self._was_manual_jog = True
+                self._saved_auto_speed_mps = self._plc.belt_speed_setpoint_mps
             if active:
                 self._jog_deadman_active = True
                 self._jog_deadman_deadline = time.monotonic() + _JOG_DEADMAN_TIMEOUT_S
@@ -307,8 +361,10 @@ class WorkcellStack:
         return True
 
     def ack_alarms(self) -> None:
+        snap = self._plc.bus.latest_snapshot()
+        active_codes = self._active_alarm_codes(snap, self._edge.last_pdm.predictive_warning)
         with self._state_lock:
-            self._alarm_acked = True
+            self._acked_alarm_codes.update(active_codes)
 
     def inject_fault(self, action: str) -> bool:
         if action == "jam":
@@ -337,7 +393,10 @@ class WorkcellStack:
                     self._wcfg.conveyor_aoi_y,
                     spawn_z,
                 ]
+                data.joint(workpiece_joint_name(0)).qvel[:] = 0.0
                 apply_workpiece_defect_appearance(model, data, 0, InspectionVerdict.REJECT_SCRATCH)
+            with self._state_lock:
+                self._aoi_cache = (0.0, b"")
             return True
         if action == "clear_all":
             self._plc.inject_physical_jam(False)
@@ -345,14 +404,30 @@ class WorkcellStack:
             self._edge.set_link_cut(False)
             with self._plant.locked_model_data() as (model, data):
                 apply_workpiece_defect_appearance(model, data, 0, InspectionVerdict.PASS)
+            with self._state_lock:
+                self._aoi_cache = (0.0, b"")
             return True
         return False
 
     async def render_aoi_png_async(self) -> bytes:
+        if self._executors_shutdown:
+            return b""
+        now = time.monotonic()
+        with self._state_lock:
+            cached_ts, cached_png = self._aoi_cache
+        if cached_png and (now - cached_ts) < _CAMERA_CACHE_TTL_S:
+            return cached_png
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._render_executor, self.render_aoi_png)
 
     async def render_overview_png_async(self) -> bytes:
+        if self._executors_shutdown:
+            return b""
+        now = time.monotonic()
+        with self._state_lock:
+            cached_ts, cached_png = self._overview_cache
+        if cached_png and (now - cached_ts) < _CAMERA_CACHE_TTL_S:
+            return cached_png
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._render_executor, self.render_overview_png)
 
@@ -360,12 +435,15 @@ class WorkcellStack:
         with self._render_lock:
             with self._plant.locked_model_data() as (model, data):
                 det, rgb = self._aoi.inspect_live(model, data, expect_motion=False)
-            with self._state_lock:
-                self._last_aoi = det
             annotated = self._aoi.annotate_frame(rgb, det)
             bgr = cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR)
             ok, buf = cv2.imencode(".png", bgr)
-            return bytes(buf.tobytes()) if ok else b""
+            png = bytes(buf.tobytes()) if ok else b""
+            with self._state_lock:
+                self._last_aoi = det
+                if png:
+                    self._aoi_cache = (time.monotonic(), png)
+            return png
 
     def render_overview_png(self) -> bytes:
         with self._render_lock:
@@ -388,7 +466,11 @@ class WorkcellStack:
                 rgb = np.asarray(renderer.render(), dtype=np.uint8)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             ok, buf = cv2.imencode(".png", bgr)
-            return bytes(buf.tobytes()) if ok else b""
+            png = bytes(buf.tobytes()) if ok else b""
+            if png:
+                with self._state_lock:
+                    self._overview_cache = (time.monotonic(), png)
+            return png
 
     def snapshot_dict(self) -> dict[str, Any]:
         snap = self._plc.bus.latest_snapshot()
@@ -397,7 +479,7 @@ class WorkcellStack:
         pdm = self._edge.last_pdm
         with self._state_lock:
             aoi = self._last_aoi
-            alarm_acked = self._alarm_acked
+            acked_codes = set(self._acked_alarm_codes)
             jog_active = self._jog_deadman_active
 
         try:
@@ -412,7 +494,7 @@ class WorkcellStack:
                     "priority": "P1",
                     "code": "E_STOP_ACTIVE",
                     "message": "Emergency Stop latched — physical STO active",
-                    "acked": alarm_acked,
+                    "acked": "E_STOP_ACTIVE" in acked_codes,
                 }
             )
         elif snap.fault != FaultCode.NONE:
@@ -421,7 +503,7 @@ class WorkcellStack:
                     "priority": "P1",
                     "code": snap.fault.value,
                     "message": f"Physical plant fault: {snap.fault.value}",
-                    "acked": alarm_acked,
+                    "acked": snap.fault.value in acked_codes,
                 }
             )
         if pdm.predictive_warning:
@@ -430,7 +512,7 @@ class WorkcellStack:
                     "priority": "P2",
                     "code": "PREDICTIVE_WARNING",
                     "message": f"IsolationForest motor anomaly (score {pdm.score:.3f})",
-                    "acked": alarm_acked,
+                    "acked": "PREDICTIVE_WARNING" in acked_codes,
                 }
             )
 
@@ -497,6 +579,7 @@ class WorkcellStack:
             "ot": {
                 "modbus_port": self._modbus_bound_port,
                 "opcua_endpoint": self._opcua_endpoint,
+                "studio_port": self._cfg.studio_port,
                 "studio_url": f"http://localhost:{self._cfg.studio_port}",
                 "mqtt_connected": self._edge.mqtt_connected,
                 "mqtt_buffered_rows": buffered,

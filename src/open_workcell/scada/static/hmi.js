@@ -1,5 +1,6 @@
 const HISTORY_LIMIT = 150;
 const HOLD_RESET_MS = 1200;
+const CAMERA_REFRESH_MS = 350;
 
 const history = {
   current: [],
@@ -7,29 +8,39 @@ const history = {
   temp: [],
 };
 
+const bootMs = performance.now();
 let lastMessageMs = 0;
 let currentState = "INIT";
-let jogTimer = null;
+let activeJogTimer = null;
+let activeJogButton = null;
+let activeJogAbort = null;
+let activeWs = null;
+let reconnectDelayMs = 1000;
 
 function byId(id) {
   return document.getElementById(id);
 }
 
-async function postJson(url, body) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return res.ok;
+async function postJson(url, body, signal = undefined) {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
-function sendCommand(command, beltSpeedMps = null) {
+function fireCommand(command, beltSpeedMps = null) {
   const payload = { command };
   if (beltSpeedMps !== null) {
     payload.belt_speed_sp_mps = beltSpeedMps;
   }
-  return postJson("/api/v1/command", payload);
+  void postJson("/api/v1/command", payload);
 }
 
 function setLed(id, active, faultStyle = false) {
@@ -50,13 +61,38 @@ function stateVisualClass(state) {
   return { cls: "state-idle", glyph: "●" };
 }
 
+function stopActiveJog() {
+  if (activeJogTimer !== null) {
+    clearInterval(activeJogTimer);
+    activeJogTimer = null;
+  }
+  if (activeJogAbort !== null) {
+    activeJogAbort.abort();
+    activeJogAbort = null;
+  }
+  if (activeJogButton !== null) {
+    activeJogButton.classList.remove("holding");
+    activeJogButton = null;
+    if (currentState === "MANUAL_JOG") {
+      void postJson("/api/v1/jog/heartbeat", { active: false });
+    }
+  }
+}
+
 function renderTopStrip(snap) {
   currentState = snap.state;
+  if (currentState !== "MANUAL_JOG" && activeJogButton !== null) {
+    stopActiveJog();
+  }
+
   const pill = byId("state-pill");
   const { cls, glyph } = stateVisualClass(snap.state);
   pill.className = `state-pill ${cls}`;
   byId("state-glyph").textContent = glyph;
   byId("state-label").textContent = snap.state;
+
+  const startBtn = byId("btn-start");
+  startBtn.textContent = snap.state === "PAUSE" ? "RESUME" : "START";
 
   const banner = byId("alarm-banner");
   const alarmText = byId("alarm-text");
@@ -111,6 +147,24 @@ function renderSensorsAndAoi(snap) {
   byId("aoi-yaw").textContent = aoi.found ? `YAW: ${aoi.yaw_deg.toFixed(1)}°` : "YAW: --";
 }
 
+function safeHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseEndpointPort(endpoint, fallback) {
+  if (!endpoint) return "DISABLED";
+  const match = /:(\d+)/.exec(endpoint);
+  return match ? `:${match[1]}` : fallback;
+}
+
 function renderOeeAndOt(snap) {
   const oee = snap.oee;
   byId("val-oee").textContent = `${(oee.oee * 100).toFixed(1)}%`;
@@ -127,11 +181,14 @@ function renderOeeAndOt(snap) {
   byId("val-down-thb").textContent = oee.downtime_cost_thb.toFixed(2);
 
   const ot = snap.ot;
-  byId("studio-link").href = ot.studio_url;
+  const studioHref = safeHttpUrl(ot.studio_url);
+  if (studioHref) {
+    byId("studio-link").href = studioHref;
+  }
   byId("hb-plc").textContent = snap.state;
   byId("hb-modbus-ep").textContent = ot.modbus_port ? `:${ot.modbus_port}` : "DISABLED";
   byId("hb-modbus").textContent = ot.modbus_port ? "ONLINE" : "OFFLINE";
-  byId("hb-opcua-ep").textContent = ot.opcua_endpoint ? ":4840" : "DISABLED";
+  byId("hb-opcua-ep").textContent = parseEndpointPort(ot.opcua_endpoint, ":4840");
   byId("hb-opcua").textContent = ot.opcua_endpoint ? "ONLINE" : "OFFLINE";
   byId("hb-mqtt-buf").textContent = `${ot.mqtt_buffered_rows} buffered`;
   byId("hb-mqtt").textContent = ot.mqtt_connected ? "ONLINE" : "WAL BUFFER";
@@ -258,64 +315,89 @@ function setupHoldReset() {
 
   const step = (now) => {
     if (!startTs) return;
-    const pct = Math.min(100, ((now - startTs) / HOLD_RESET_MS) * 100);
+    const pct = Math.max(0, Math.min(100, ((now - startTs) / HOLD_RESET_MS) * 100));
     fill.style.width = `${pct}%`;
     if (pct >= 100) {
       cancelHold();
-      sendCommand("RESET");
+      fireCommand("RESET");
       return;
     }
     rafId = requestAnimationFrame(step);
   };
 
-  btn.addEventListener("pointerdown", () => {
+  btn.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    cancelHold();
     startTs = performance.now();
     rafId = requestAnimationFrame(step);
   });
   btn.addEventListener("pointerup", cancelHold);
   btn.addEventListener("pointerleave", cancelHold);
   btn.addEventListener("pointercancel", cancelHold);
+  window.addEventListener("blur", cancelHold);
 }
 
 function setupDeadmanJog(buttonId, payloadFactory) {
   const btn = byId(buttonId);
-  const stopJog = () => {
-    if (jogTimer !== null) {
-      clearInterval(jogTimer);
-      jogTimer = null;
+  btn.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || btn.disabled || currentState !== "MANUAL_JOG") return;
+    stopActiveJog();
+    if (btn.setPointerCapture) {
+      try {
+        btn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events.
+      }
     }
-    btn.classList.remove("holding");
-    if (currentState === "MANUAL_JOG") {
-      postJson("/api/v1/jog/heartbeat", { active: false });
+    activeJogButton = btn;
+    activeJogAbort = new AbortController();
+    btn.classList.add("holding");
+
+    const sendPulse = () => {
+      if (activeJogButton !== btn || currentState !== "MANUAL_JOG" || document.hidden) {
+        stopActiveJog();
+        return;
+      }
+      const signal = activeJogAbort ? activeJogAbort.signal : undefined;
+      void postJson("/api/v1/jog/heartbeat", payloadFactory(), signal);
+    };
+    sendPulse();
+    activeJogTimer = setInterval(sendPulse, 80);
+  });
+
+  const releaseIfActive = () => {
+    if (activeJogButton === btn) {
+      stopActiveJog();
     }
   };
-
-  btn.addEventListener("pointerdown", () => {
-    if (btn.disabled || currentState !== "MANUAL_JOG") return;
-    btn.classList.add("holding");
-    const sendPulse = () => postJson("/api/v1/jog/heartbeat", payloadFactory());
-    sendPulse();
-    jogTimer = setInterval(sendPulse, 80);
-  });
-  btn.addEventListener("pointerup", stopJog);
-  btn.addEventListener("pointerleave", stopJog);
-  btn.addEventListener("pointercancel", stopJog);
-  window.addEventListener("blur", stopJog);
+  btn.addEventListener("pointerup", releaseIfActive);
+  btn.addEventListener("pointercancel", releaseIfActive);
 }
 
 function setupControls() {
-  byId("btn-start").addEventListener("click", () => sendCommand("START"));
-  byId("btn-pause").addEventListener("click", () => sendCommand("PAUSE"));
-  byId("btn-stop").addEventListener("click", () => sendCommand("STOP"));
-  byId("btn-manual").addEventListener("click", () => sendCommand("ENTER_MANUAL_JOG"));
-  byId("btn-home").addEventListener("click", () => sendCommand("HOME"));
-  byId("btn-estop").addEventListener("click", () => sendCommand("E_STOP"));
-  byId("btn-ack").addEventListener("click", () => postJson("/api/v1/alarms/ack", {}));
+  byId("btn-start").addEventListener("click", () => {
+    const cmd = currentState === "PAUSE" ? "RESUME" : "START";
+    fireCommand(cmd);
+  });
+  byId("btn-pause").addEventListener("click", () => fireCommand("PAUSE"));
+  byId("btn-stop").addEventListener("click", () => fireCommand("STOP"));
+  byId("btn-manual").addEventListener("click", () => fireCommand("ENTER_MANUAL_JOG"));
+  byId("btn-home").addEventListener("click", () => fireCommand("HOME"));
+  byId("btn-estop").addEventListener("click", () => fireCommand("E_STOP"));
+  byId("btn-ack").addEventListener("click", () => {
+    void postJson("/api/v1/alarms/ack", {});
+  });
 
   window.addEventListener("keydown", (ev) => {
     if (ev.shiftKey && ev.key === "Escape") {
       ev.preventDefault();
-      sendCommand("E_STOP");
+      fireCommand("E_STOP");
+    }
+  });
+  window.addEventListener("blur", stopActiveJog);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopActiveJog();
     }
   });
 
@@ -325,12 +407,12 @@ function setupControls() {
   });
   byId("btn-apply-speed").addEventListener("click", () => {
     const mps = Number(slider.value) / 1000.0;
-    postJson("/api/v1/setpoint", { belt_speed_sp_mps: mps });
+    void postJson("/api/v1/setpoint", { belt_speed_sp_mps: mps });
   });
 
   document.querySelectorAll(".btn-fault").forEach((btn) => {
     btn.addEventListener("click", () => {
-      postJson("/api/v1/fault/inject", { action: btn.dataset.fault });
+      void postJson("/api/v1/fault/inject", { action: btn.dataset.fault });
     });
   });
 
@@ -342,34 +424,56 @@ function setupControls() {
 function startHeartbeatMonitor() {
   const badge = byId("heartbeat-badge");
   setInterval(() => {
-    if (!lastMessageMs) return;
-    const ageMs = performance.now() - lastMessageMs;
+    const refMs = lastMessageMs || bootMs;
+    const ageMs = performance.now() - refMs;
     badge.classList.remove("heartbeat-stale", "heartbeat-loss");
     if (ageMs > 10000) {
       badge.textContent = "P1 COMM LOSS";
       badge.classList.add("heartbeat-loss");
     } else if (ageMs > 2000) {
-      badge.textContent = `STALE (+${(ageMs / 1000).toFixed(1)}s)`;
+      const label = lastMessageMs ? `STALE (+${(ageMs / 1000).toFixed(1)}s)` : "NO LINK";
+      badge.textContent = label;
       badge.classList.add("heartbeat-stale");
-    } else {
+    } else if (lastMessageMs) {
       badge.textContent = `LIVE · ${Math.round(ageMs)}ms`;
     }
   }, 400);
 }
 
-function startCameraPolling() {
-  const overview = byId("img-overview");
-  const aoi = byId("img-aoi");
-  setInterval(() => {
-    const ts = Date.now();
-    overview.src = `/api/v1/camera/overview.png?t=${ts}`;
-    aoi.src = `/api/v1/camera/aoi.png?t=${ts}`;
-  }, 350);
+function scheduleSequentialCamera(imgId, baseUrl) {
+  const img = byId(imgId);
+  if (!img) return;
+  let timer = 0;
+
+  const loadNext = () => {
+    if (document.hidden) {
+      timer = window.setTimeout(loadNext, CAMERA_REFRESH_MS * 2);
+      return;
+    }
+    img.src = `${baseUrl}?t=${Date.now()}`;
+  };
+
+  const onSettled = () => {
+    if (timer) clearTimeout(timer);
+    timer = window.setTimeout(loadNext, CAMERA_REFRESH_MS);
+  };
+
+  img.addEventListener("load", onSettled);
+  img.addEventListener("error", onSettled);
+  onSettled();
 }
 
 function connectTelemetryWebSocket() {
+  if (activeWs && activeWs.readyState <= WebSocket.OPEN) {
+    return;
+  }
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${window.location.host}/ws/telemetry`);
+  activeWs = ws;
+
+  ws.addEventListener("open", () => {
+    reconnectDelayMs = 1000;
+  });
   ws.addEventListener("message", (ev) => {
     try {
       applySnapshot(JSON.parse(ev.data));
@@ -377,13 +481,22 @@ function connectTelemetryWebSocket() {
       // Ignore malformed frame.
     }
   });
+  ws.addEventListener("error", () => {
+    ws.close();
+  });
   ws.addEventListener("close", () => {
-    setTimeout(connectTelemetryWebSocket, 1000);
+    if (activeWs === ws) {
+      activeWs = null;
+      const delay = reconnectDelayMs;
+      reconnectDelayMs = Math.min(8000, reconnectDelayMs * 2);
+      setTimeout(connectTelemetryWebSocket, delay);
+    }
   });
 }
 
 setupTabs();
 setupControls();
 startHeartbeatMonitor();
-startCameraPolling();
+scheduleSequentialCamera("img-overview", "/api/v1/camera/overview.png");
+scheduleSequentialCamera("img-aoi", "/api/v1/camera/aoi.png");
 connectTelemetryWebSocket();

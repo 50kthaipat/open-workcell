@@ -7,26 +7,26 @@
   <link rel="stylesheet" href="/static/hmi.css" />
 </head>
 <body>
-  <header class="safety-strip" role="banner">
+  <header class="safety-strip">
     <div class="strip-group">
       <div id="state-pill" class="state-pill state-idle" aria-live="polite">
         <span id="state-glyph" class="glyph">●</span>
         <span id="state-label">INIT</span>
       </div>
       <div id="alarm-banner" class="alarm-banner alarm-clear" aria-live="assertive">
-        <span id="alarm-text">SYSTEM NOMINAL — NO ACTIVE ALARMS</span>
+        <span id="alarm-text" class="alarm-text">SYSTEM NOMINAL — NO ACTIVE ALARMS</span>
         <button id="btn-ack" class="btn-ack hidden" type="button">ACK</button>
       </div>
     </div>
 
     <div class="strip-group strip-controls">
       <div id="heartbeat-badge" class="heartbeat-badge">CONNECTING</div>
-      <div class="mode-buttons" role="group" aria-label="Line mode controls">
+      <fieldset class="mode-buttons" aria-label="Line mode controls">
         <button id="btn-start" class="btn-op" type="button">START</button>
         <button id="btn-pause" class="btn-op" type="button">PAUSE</button>
         <button id="btn-stop" class="btn-op" type="button">STOP</button>
         <button id="btn-manual" class="btn-op" type="button">MANUAL</button>
-      </div>
+      </fieldset>
       <button id="btn-reset-hold" class="btn-hold-reset" type="button" title="Press and hold 1.2s to unlatch safety &amp; reset">
         <span id="reset-progress" class="hold-fill"></span>
         <span class="hold-label">HOLD RESET (1.2s)</span>
@@ -48,7 +48,7 @@
         <div class="viewport-meta">
           <span id="sim-clock" class="mono">T=0.000s</span>
           <a id="studio-link" class="btn-link" href="http://localhost:8080" target="_blank" rel="noopener noreferrer">
-            OPEN STUDIO 3D :8080
+            OPEN STUDIO 3D
           </a>
         </div>
       </div>
@@ -81,18 +81,18 @@
 
     <aside class="right-rail" aria-label="Process, OT Inspector, and Predictive Maintenance">
       <nav class="tab-bar" role="tablist">
-        <button class="tab-btn active" data-tab="process" role="tab" aria-selected="true" type="button">
+        <button id="tab-btn-process" class="tab-btn active" data-tab="process" role="tab" aria-selected="true" aria-controls="tab-process" type="button">
           1 · Process &amp; OEE
         </button>
-        <button class="tab-btn" data-tab="ot" role="tab" aria-selected="false" type="button">
+        <button id="tab-btn-ot" class="tab-btn" data-tab="ot" role="tab" aria-selected="false" aria-controls="tab-ot" type="button">
           2 · PLC &amp; OT
         </button>
-        <button class="tab-btn" data-tab="pdm" role="tab" aria-selected="false" type="button">
+        <button id="tab-btn-pdm" class="tab-btn" data-tab="pdm" role="tab" aria-selected="false" aria-controls="tab-pdm" type="button">
           3 · PdM &amp; Faults
         </button>
       </nav>
 
-      <div id="tab-process" class="tab-panel active" role="tabpanel">
+      <div id="tab-process" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-process">
         <div class="card">
           <div class="card-title">OVERALL EQUIPMENT EFFECTIVENESS (OEE)</div>
           <div class="oee-hero">
@@ -104,10 +104,10 @@
             </div>
           </div>
           <div class="kpi-grid mono">
-            <div class="kpi-box"><label>GOOD PARTS</label><strong id="val-good">0</strong></div>
-            <div class="kpi-box"><label>REJECTED</label><strong id="val-rej">0</strong></div>
-            <div class="kpi-box"><label>SCRAP (THB)</label><strong id="val-scrap-thb">0.00</strong></div>
-            <div class="kpi-box"><label>DOWNTIME (THB)</label><strong id="val-down-thb">0.00</strong></div>
+            <div class="kpi-box"><span class="kpi-label">GOOD PARTS</span><strong id="val-good">0</strong></div>
+            <div class="kpi-box"><span class="kpi-label">REJECTED</span><strong id="val-rej">0</strong></div>
+            <div class="kpi-box"><span class="kpi-label">SCRAP (THB)</span><strong id="val-scrap-thb">0.00</strong></div>
+            <div class="kpi-box"><span class="kpi-label">DOWNTIME (THB)</span><strong id="val-down-thb">0.00</strong></div>
           </div>
         </div>
 
@@ -115,7 +115,7 @@
           <div class="card-title">SUBSYSTEM HEARTBEAT</div>
           <table class="data-table mono">
             <thead>
-              <tr><th>Subsystem</th><th>Endpoint</th><th>Status</th></tr>
+              <tr><th scope="col">Subsystem</th><th scope="col">Endpoint</th><th scope="col">Status</th></tr>
             </thead>
             <tbody>
               <tr><td>MuJoCo Plant</td><td>500 Hz dt=2ms</td><td id="hb-plant">ONLINE</td></tr>
@@ -128,7 +128,7 @@
         </div>
       </div>
 
-      <div id="tab-ot" class="tab-panel" role="tabpanel">
+      <div id="tab-ot" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-ot">
         <div class="card">
           <div class="card-title">CONVEYOR SETPOINT &amp; LIVE OT REGISTER MAP</div>
           <div class="control-row">
@@ -137,7 +137,7 @@
             <button id="btn-apply-speed" class="btn-op" type="button">WRITE HR1</button>
           </div>
           <table class="data-table mono">
-            <thead><tr><th>Tag / Register</th><th>Protocol</th><th>Value</th></tr></thead>
+            <thead><tr><th scope="col">Tag / Register</th><th scope="col">Protocol</th><th scope="col">Value</th></tr></thead>
             <tbody>
               <tr><td>IR2 · Belt Speed</td><td>Modbus / UA</td><td id="tag-speed">0.0 mm/s</td></tr>
               <tr><td>IR3 · Shaft Torque</td><td>Modbus / UA</td><td id="tag-torque">0.000 Nm</td></tr>
@@ -160,7 +160,7 @@
         </div>
       </div>
 
-      <div id="tab-pdm" class="tab-panel" role="tabpanel">
+      <div id="tab-pdm" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-pdm">
         <div class="card">
           <div class="card-title-row">
             <span class="card-title">PREDICTIVE MAINTENANCE (ISOLATION FOREST)</span>

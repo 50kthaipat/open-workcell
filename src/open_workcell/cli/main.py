@@ -158,7 +158,6 @@ def studio(
     native: bool = typer.Option(False, "--native", help="Launch native desktop viewer."),
 ) -> None:
     """Launch MuJoCo Studio 3D viewport with WorkcellSimPlugin and WorkcellViewerPlugin."""
-    import mujoco
     import mujoco.studio as mj_studio
 
     from open_workcell.robotics.spec import WorkcellConfig, build_workcell_spec
@@ -178,7 +177,6 @@ def studio(
             sim_plugins=[sim_plugin],
             viewer_plugins=[viewer_plugin],
         )
-    _ = mujoco.__version__
 
 
 if __name__ == "__main__":
