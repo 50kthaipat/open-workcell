@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import math
+import queue
 import socket
 
 from pymodbus.server import ModbusTcpServer
@@ -15,6 +18,8 @@ from open_workcell.core.models import (
     WorkcellSnapshot,
 )
 from open_workcell.plc.runtime import PlcRuntime, clamp_i16, clamp_u16, rad_to_mrad_i16
+
+_LOGGER = logging.getLogger(__name__)
 
 # Discrete Inputs (FC 02, RO — Physical Plant Sensors)
 DI_PE_INFEED = 0
@@ -58,6 +63,13 @@ HR_JOG_JPOS_START = 2
 HR_JOG_GRIPPER_UM = 8
 HR_INJECT_PHYSICAL_FAULT = 9
 
+# Pulse codes for HR_INJECT_PHYSICAL_FAULT
+FAULT_PULSE_JAM_ON = 1
+FAULT_PULSE_JAM_OFF = 2
+FAULT_PULSE_THERMAL_HIGH = 3
+FAULT_PULSE_THERMAL_NORMAL = 4
+FAULT_PULSE_CLEAR_ALL = 5
+
 _FC_COIL = 1
 _FC_DISCRETE_IN = 2
 _FC_HOLDING_REG = 3
@@ -88,7 +100,9 @@ def _find_free_port(host: str) -> int:
         return int(sock.getsockname()[1])
 
 
-def _to_u16_twos(val: int) -> int:
+def _to_u16_twos(val: float) -> int:
+    if not math.isfinite(val):
+        return 0
     return clamp_i16(val) & 0xFFFF
 
 
@@ -155,6 +169,11 @@ class ModbusOtServer:
         self._last_conv_en = self._plc.conveyor_enabled
         self._last_pusher_cmd = self._plc.pusher_override
         self._last_speed_sp_mmps = clamp_u16(self._plc.belt_speed_setpoint_mps * 1000.0)
+        self._last_jog_arm_raw = tuple(
+            _to_u16_twos(rad_to_mrad_i16(v)) for v in self._plc.plant.cfg.home_qpos[:6]
+        )
+        self._last_jog_grip_um = clamp_u16(self._plc.plant.cfg.gripper_open_pos * 1_000_000.0)
+
         await ctx.async_setValues(
             _DEVICE_ID,
             _FC_COIL,
@@ -162,15 +181,20 @@ class ModbusOtServer:
             [self._last_conv_en, self._last_pusher_cmd, False, False, False],
         )
         await ctx.async_setValues(
-            _DEVICE_ID, _FC_HOLDING_REG, HR_BELT_SPEED_SP_MMPS, [self._last_speed_sp_mmps]
-        )
-        await ctx.async_setValues(
-            _DEVICE_ID, _FC_HOLDING_REG, HR_JOG_GRIPPER_UM, [self._last_jog_grip_um]
+            _DEVICE_ID,
+            _FC_HOLDING_REG,
+            HR_BELT_SPEED_SP_MMPS,
+            [self._last_speed_sp_mmps, *self._last_jog_arm_raw, self._last_jog_grip_um, 0],
         )
         await self._write_inputs_from_snapshot(self._plc.bus.latest_snapshot())
 
         self._serve_task = asyncio.create_task(self._server.serve_forever())
         await asyncio.sleep(0.05)
+        if self._serve_task.done():
+            exc = self._serve_task.exception()
+            await self.stop()
+            raise RuntimeError(f"ModbusTcpServer failed to bind {self._host}:{bind_port}") from exc
+
         self._sync_task = asyncio.create_task(self._sync_loop())
         return bind_port
 
@@ -190,23 +214,33 @@ class ModbusOtServer:
             self._serve_task = None
         self._bound_port = None
 
+    def _submit_cmd_safe(self, cmd: StationCommand) -> None:
+        with contextlib.suppress(queue.Full):
+            self._plc.bus.submit_command(ControlCommand(command=cmd, source="modbus"))
+
     async def _sync_loop(self) -> None:
         while True:
-            await self._ingest_client_writes()
-            snap = (
-                self._plc.scan_once(step_plant=True)
-                if self._drive_plc_scan
-                else self._plc.bus.latest_snapshot()
-            )
-            await self._write_inputs_from_snapshot(snap)
-            await self._mirror_plc_setpoints()
+            try:
+                await self._ingest_client_writes()
+                snap = (
+                    self._plc.scan_once(step_plant=True)
+                    if self._drive_plc_scan
+                    else self._plc.bus.latest_snapshot()
+                )
+                await self._write_inputs_from_snapshot(snap)
+                await self._mirror_plc_setpoints()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOGGER.exception("ModbusOtServer sync cycle error")
             await asyncio.sleep(self._sync_interval_s)
 
     async def _ingest_client_writes(self) -> None:
         if self._server is None:
             return
-        await self._ingest_coils()
+        # Process holding registers before coils so physical fault clears run before RESET pulses.
         await self._ingest_holding_registers()
+        await self._ingest_coils()
 
     async def _ingest_coils(self) -> None:
         if self._server is None:
@@ -231,17 +265,15 @@ class ModbusOtServer:
             self._last_gripper_close = grip_close
             self._plc.set_jog_targets(gripper_m=0.005 if grip_close else 0.035)
 
-        if bool(coils[COIL_ESTOP_CMD]) and self._plc.state != LineState.E_STOP:
-            self._plc.bus.submit_command(
-                ControlCommand(command=StationCommand.E_STOP, source="modbus")
-            )
+        estop_pulse = bool(coils[COIL_ESTOP_CMD])
+        if estop_pulse:
+            await ctx.async_setValues(_DEVICE_ID, _FC_COIL, COIL_ESTOP_CMD, [False])
+            self._submit_cmd_safe(StationCommand.E_STOP)
+            return
 
         if bool(coils[COIL_FAULT_RESET_PULSE]):
             await ctx.async_setValues(_DEVICE_ID, _FC_COIL, COIL_FAULT_RESET_PULSE, [False])
-            await ctx.async_setValues(_DEVICE_ID, _FC_COIL, COIL_ESTOP_CMD, [False])
-            self._plc.bus.submit_command(
-                ControlCommand(command=StationCommand.RESET, source="modbus")
-            )
+            self._submit_cmd_safe(StationCommand.RESET)
 
     async def _ingest_holding_registers(self) -> None:
         if self._server is None:
@@ -251,12 +283,17 @@ class ModbusOtServer:
         if not isinstance(hrs, list) or len(hrs) < 10:
             return
 
+        fault_pulse = int(hrs[HR_INJECT_PHYSICAL_FAULT])
+        if fault_pulse != 0:
+            await ctx.async_setValues(_DEVICE_ID, _FC_HOLDING_REG, HR_INJECT_PHYSICAL_FAULT, [0])
+            self._apply_fault_pulse(fault_pulse)
+
         cmd_code = int(hrs[HR_STATION_CMD])
         if cmd_code != 0:
             await ctx.async_setValues(_DEVICE_ID, _FC_HOLDING_REG, HR_STATION_CMD, [0])
             cmd = CODE_TO_COMMAND.get(cmd_code)
             if cmd is not None:
-                self._plc.bus.submit_command(ControlCommand(command=cmd, source="modbus"))
+                self._submit_cmd_safe(cmd)
 
         sp_mmps = int(hrs[HR_BELT_SPEED_SP_MMPS])
         if sp_mmps != self._last_speed_sp_mmps:
@@ -264,20 +301,15 @@ class ModbusOtServer:
             self._plc.set_belt_speed_setpoint(sp_mmps / 1000.0)
 
         jog_arm_raw = tuple(int(hrs[HR_JOG_JPOS_START + idx]) for idx in range(6))
-        jog_grip_um = int(hrs[HR_JOG_GRIPPER_UM])
-        if jog_arm_raw != self._last_jog_arm_raw or jog_grip_um != self._last_jog_grip_um:
+        if jog_arm_raw != self._last_jog_arm_raw:
             self._last_jog_arm_raw = jog_arm_raw
-            self._last_jog_grip_um = jog_grip_um
             jog_arm = tuple(_from_u16_twos(raw) / 1000.0 for raw in jog_arm_raw)
-            self._plc.set_jog_targets(
-                arm_rad=jog_arm if any(v != 0.0 for v in jog_arm) else None,
-                gripper_m=jog_grip_um / 1_000_000.0,
-            )
+            self._plc.set_jog_targets(arm_rad=jog_arm)
 
-        fault_pulse = int(hrs[HR_INJECT_PHYSICAL_FAULT])
-        if fault_pulse != 0:
-            await ctx.async_setValues(_DEVICE_ID, _FC_HOLDING_REG, HR_INJECT_PHYSICAL_FAULT, [0])
-            self._apply_fault_pulse(fault_pulse)
+        jog_grip_um = int(hrs[HR_JOG_GRIPPER_UM])
+        if jog_grip_um != self._last_jog_grip_um:
+            self._last_jog_grip_um = jog_grip_um
+            self._plc.set_jog_targets(gripper_m=jog_grip_um / 1_000_000.0)
 
     async def _mirror_plc_setpoints(self) -> None:
         if self._server is None:
@@ -299,13 +331,16 @@ class ModbusOtServer:
             await ctx.async_setValues(_DEVICE_ID, _FC_HOLDING_REG, HR_BELT_SPEED_SP_MMPS, [plc_sp])
 
     def _apply_fault_pulse(self, code: int) -> None:
-        if code == 1:
+        if code == FAULT_PULSE_JAM_ON:
             self._plc.inject_physical_jam(True)
-        elif code == 2:
+        elif code == FAULT_PULSE_JAM_OFF:
             self._plc.inject_physical_jam(False)
-        elif code == 3:
+        elif code == FAULT_PULSE_THERMAL_HIGH:
             self._plc.set_thermal_load(4.0)
-        elif code == 4:
+        elif code == FAULT_PULSE_THERMAL_NORMAL:
+            self._plc.set_thermal_load(1.0)
+        elif code == FAULT_PULSE_CLEAR_ALL:
+            self._plc.inject_physical_jam(False)
             self._plc.set_thermal_load(1.0)
 
     async def _write_inputs_from_snapshot(self, snap: WorkcellSnapshot) -> None:
@@ -331,17 +366,17 @@ class ModbusOtServer:
             STATE_TO_CODE[snap.state],
             FAULT_TO_CODE[snap.fault],
             clamp_u16(s.belt_speed_mps * 1000.0),
-            _to_u16_twos(round(s.motor_torque_nm * 100.0)),
+            _to_u16_twos(s.motor_torque_nm * 100.0),
             clamp_u16(s.motor_current_a * 1000.0),
-            _to_u16_twos(round(s.motor_temp_c * 10.0)),
+            _to_u16_twos(s.motor_temp_c * 10.0),
             clamp_u16(s.motor_vibration_mms * 100.0),
             clamp_u16(s.pusher_pos_m * 1000.0),
             clamp_u16(snap.total_parts),
             clamp_u16(snap.good_parts),
             clamp_u16(snap.rejected_parts),
             *(_to_u16_twos(rad_to_mrad_i16(v)) for v in s.arm_qpos_rad[:6]),
-            *(_to_u16_twos(round(v * 100.0)) for v in s.arm_torque_nm[:6]),
+            *(_to_u16_twos(v * 100.0) for v in s.arm_torque_nm[:6]),
             clamp_u16(snap.oee * 10000.0),
-            _to_u16_twos(round(snap.anomaly_score * 1000.0)),
+            _to_u16_twos(snap.anomaly_score * 1000.0),
         ]
         await ctx.async_setValues(_DEVICE_ID, _FC_INPUT_REG, 0, ir_vals)

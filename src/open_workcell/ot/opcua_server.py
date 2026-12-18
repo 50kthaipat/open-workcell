@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import math
+import queue
 import socket
 from typing import Any
 
@@ -11,6 +14,27 @@ from asyncua.server.server import Server
 
 from open_workcell.core.models import ControlCommand, StationCommand, WorkcellSnapshot
 from open_workcell.plc.runtime import PlcRuntime
+
+_LOGGER = logging.getLogger(__name__)
+
+_NODE_SPEED_SP = "Conveyor.SpeedSetpointMps"
+_NODE_PUSHER_CMD = "Conveyor.RejectPusherCmd"
+_NODE_INJECT_JAM = "Conveyor.InjectPhysicalJam"
+_NODE_THERMAL_MULT = "Conveyor.ThermalLoadMultiplier"
+
+_ALLOWED_OPERATOR_COMMANDS = frozenset(
+    {
+        StationCommand.INITIALIZE,
+        StationCommand.HOME,
+        StationCommand.START,
+        StationCommand.PAUSE,
+        StationCommand.RESUME,
+        StationCommand.STOP,
+        StationCommand.ENTER_MANUAL_JOG,
+        StationCommand.RESET,
+        StationCommand.E_STOP,
+    }
+)
 
 
 def _find_free_port(host: str) -> int:
@@ -44,6 +68,7 @@ class OpcUaOtServer:
         self._ns_idx = 0
         self._nodes: dict[str, Any] = {}
         self._sync_task: asyncio.Task[None] | None = None
+        self._io_lock = asyncio.Lock()
 
         self._last_sp = 0.0
         self._last_pusher = False
@@ -55,6 +80,13 @@ class OpcUaOtServer:
         if self._endpoint is None:
             raise RuntimeError("OpcUaOtServer has not been started")
         return self._endpoint
+
+    def _submit_cmd_safe(self, cmd: StationCommand) -> bool:
+        try:
+            self._plc.bus.submit_command(ControlCommand(command=cmd, source="opcua"))
+        except queue.Full:
+            return False
+        return True
 
     async def start(self) -> str:
         if self._server is not None:
@@ -89,28 +121,28 @@ class OpcUaOtServer:
         self._last_sp = float(self._plc.belt_speed_setpoint_mps)
         sp = await conv.add_variable(ns, "SpeedSetpointMps", self._last_sp, ua.VariantType.Double)
         await sp.set_writable()
-        self._nodes["Conveyor.SpeedSetpointMps"] = sp
+        self._nodes[_NODE_SPEED_SP] = sp
 
         self._last_pusher = bool(self._plc.pusher_override)
         pusher_cmd = await conv.add_variable(
             ns, "RejectPusherCmd", self._last_pusher, ua.VariantType.Boolean
         )
         await pusher_cmd.set_writable()
-        self._nodes["Conveyor.RejectPusherCmd"] = pusher_cmd
+        self._nodes[_NODE_PUSHER_CMD] = pusher_cmd
 
         self._last_jam = bool(self._plc.jam_injected)
         jam_cmd = await conv.add_variable(
             ns, "InjectPhysicalJam", self._last_jam, ua.VariantType.Boolean
         )
         await jam_cmd.set_writable()
-        self._nodes["Conveyor.InjectPhysicalJam"] = jam_cmd
+        self._nodes[_NODE_INJECT_JAM] = jam_cmd
 
         self._last_thermal_mult = float(self._plc.thermal_load_multiplier)
         thermal_cmd = await conv.add_variable(
             ns, "ThermalLoadMultiplier", self._last_thermal_mult, ua.VariantType.Double
         )
         await thermal_cmd.set_writable()
-        self._nodes["Conveyor.ThermalLoadMultiplier"] = thermal_cmd
+        self._nodes[_NODE_THERMAL_MULT] = thermal_cmd
 
         for name in (
             "ActualSpeedMps",
@@ -159,23 +191,19 @@ class OpcUaOtServer:
                 cmd = StationCommand(str(cmd_str).strip())
             except ValueError:
                 return False
-            self._plc.bus.submit_command(ControlCommand(command=cmd, source="opcua"))
-            return True
+            if cmd not in _ALLOWED_OPERATOR_COMMANDS:
+                return False
+            return self._submit_cmd_safe(cmd)
 
         @uamethod
         def trigger_estop(_parent: Any) -> bool:
-            self._plc.bus.submit_command(
-                ControlCommand(command=StationCommand.E_STOP, source="opcua")
-            )
-            return True
+            return self._submit_cmd_safe(StationCommand.E_STOP)
 
         @uamethod
         async def reset_safety(_parent: Any) -> bool:
-            await self._ingest_client_writes()
-            self._plc.bus.submit_command(
-                ControlCommand(command=StationCommand.RESET, source="opcua")
-            )
-            return True
+            async with self._io_lock:
+                await self._ingest_client_writes_locked()
+            return self._submit_cmd_safe(StationCommand.RESET)
 
         await safety.add_method(
             ns,
@@ -213,65 +241,63 @@ class OpcUaOtServer:
 
     async def _sync_loop(self) -> None:
         while True:
-            await self._ingest_client_writes()
-            snap = (
-                self._plc.scan_once(step_plant=True)
-                if self._drive_plc_scan
-                else self._plc.bus.latest_snapshot()
-            )
-            await self._write_nodes_from_snapshot(snap)
-            await self._mirror_plc_setpoints()
+            try:
+                async with self._io_lock:
+                    await self._ingest_client_writes_locked()
+                    snap = (
+                        self._plc.scan_once(step_plant=True)
+                        if self._drive_plc_scan
+                        else self._plc.bus.latest_snapshot()
+                    )
+                    await self._write_nodes_from_snapshot(snap)
+                    await self._mirror_plc_setpoints_locked()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOGGER.exception("OpcUaOtServer sync cycle error")
             await asyncio.sleep(self._sync_interval_s)
 
-    async def _ingest_client_writes(self) -> None:
-        sp = float(await self._nodes["Conveyor.SpeedSetpointMps"].read_value())
-        if abs(sp - self._last_sp) > 1e-6:
+    async def _ingest_client_writes_locked(self) -> None:
+        sp = float(await self._nodes[_NODE_SPEED_SP].read_value())
+        if math.isfinite(sp) and abs(sp - self._last_sp) > 1e-6:
             self._last_sp = sp
             self._plc.set_belt_speed_setpoint(sp)
 
-        pusher = bool(await self._nodes["Conveyor.RejectPusherCmd"].read_value())
+        pusher = bool(await self._nodes[_NODE_PUSHER_CMD].read_value())
         if pusher != self._last_pusher:
             self._last_pusher = pusher
             self._plc.set_pusher_override(pusher)
 
-        jam = bool(await self._nodes["Conveyor.InjectPhysicalJam"].read_value())
+        jam = bool(await self._nodes[_NODE_INJECT_JAM].read_value())
         if jam != self._last_jam:
             self._last_jam = jam
             self._plc.inject_physical_jam(jam)
 
-        thermal = float(await self._nodes["Conveyor.ThermalLoadMultiplier"].read_value())
-        if abs(thermal - self._last_thermal_mult) > 1e-6:
+        thermal = float(await self._nodes[_NODE_THERMAL_MULT].read_value())
+        if math.isfinite(thermal) and abs(thermal - self._last_thermal_mult) > 1e-6:
             self._last_thermal_mult = thermal
             self._plc.set_thermal_load(thermal)
 
-    async def _mirror_plc_setpoints(self) -> None:
+    async def _mirror_plc_setpoints_locked(self) -> None:
         plc_sp = float(self._plc.belt_speed_setpoint_mps)
         if abs(plc_sp - self._last_sp) > 1e-6:
             self._last_sp = plc_sp
-            await self._nodes["Conveyor.SpeedSetpointMps"].write_value(
-                plc_sp, ua.VariantType.Double
-            )
+            await self._nodes[_NODE_SPEED_SP].write_value(plc_sp, ua.VariantType.Double)
 
         plc_pusher = bool(self._plc.pusher_override)
         if plc_pusher != self._last_pusher:
             self._last_pusher = plc_pusher
-            await self._nodes["Conveyor.RejectPusherCmd"].write_value(
-                plc_pusher, ua.VariantType.Boolean
-            )
+            await self._nodes[_NODE_PUSHER_CMD].write_value(plc_pusher, ua.VariantType.Boolean)
 
         plc_jam = bool(self._plc.jam_injected)
         if plc_jam != self._last_jam:
             self._last_jam = plc_jam
-            await self._nodes["Conveyor.InjectPhysicalJam"].write_value(
-                plc_jam, ua.VariantType.Boolean
-            )
+            await self._nodes[_NODE_INJECT_JAM].write_value(plc_jam, ua.VariantType.Boolean)
 
         plc_thermal = float(self._plc.thermal_load_multiplier)
         if abs(plc_thermal - self._last_thermal_mult) > 1e-6:
             self._last_thermal_mult = plc_thermal
-            await self._nodes["Conveyor.ThermalLoadMultiplier"].write_value(
-                plc_thermal, ua.VariantType.Double
-            )
+            await self._nodes[_NODE_THERMAL_MULT].write_value(plc_thermal, ua.VariantType.Double)
 
     async def _write_nodes_from_snapshot(self, snap: WorkcellSnapshot) -> None:
         s = snap.sensors

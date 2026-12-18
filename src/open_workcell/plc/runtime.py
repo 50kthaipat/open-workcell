@@ -18,6 +18,18 @@ from open_workcell.core.models import (
 from open_workcell.core.state_machine import InvalidTransitionError, WorkcellStateMachine
 from open_workcell.runtime.plant import PhysicsPlant
 
+_INTERNAL_ONLY_COMMANDS = frozenset({StationCommand.HOME_COMPLETE, StationCommand.TRIGGER_FAULT})
+_MOTION_ENABLING_COMMANDS = frozenset(
+    {
+        StationCommand.INITIALIZE,
+        StationCommand.HOME,
+        StationCommand.START,
+        StationCommand.RESUME,
+        StationCommand.ENTER_MANUAL_JOG,
+    }
+)
+_MAX_THERMAL_MULTIPLIER = 10.0
+
 
 @dataclass(frozen=True, slots=True)
 class PlcConfig:
@@ -56,6 +68,11 @@ class PlcRuntime:
         self._jog_gripper_m = self._plant.cfg.gripper_open_pos
         self._auto_arm_rad = self._plant.cfg.home_qpos
         self._auto_gripper_m = (
+            self._plant.cfg.gripper_open_pos,
+            self._plant.cfg.gripper_open_pos,
+        )
+        self._pause_arm_rad = self._plant.cfg.home_qpos
+        self._pause_gripper_m = (
             self._plant.cfg.gripper_open_pos,
             self._plant.cfg.gripper_open_pos,
         )
@@ -126,8 +143,11 @@ class PlcRuntime:
             self._conveyor_enabled = bool(enabled)
 
     def set_belt_speed_setpoint(self, speed_mps: float) -> None:
+        val = float(speed_mps)
+        if not math.isfinite(val):
+            return
         with self._lock:
-            self._belt_speed_sp_mps = max(0.0, min(self._cfg.max_belt_speed_mps, float(speed_mps)))
+            self._belt_speed_sp_mps = max(0.0, min(self._cfg.max_belt_speed_mps, val))
 
     def set_pusher_override(self, extend: bool) -> None:
         with self._lock:
@@ -140,9 +160,13 @@ class PlcRuntime:
     ) -> None:
         with self._lock:
             if arm_rad is not None and len(arm_rad) == 6:
-                self._jog_arm_rad = tuple(float(v) for v in arm_rad)
+                parsed = tuple(float(v) for v in arm_rad)
+                if all(math.isfinite(v) for v in parsed):
+                    self._jog_arm_rad = parsed
             if gripper_m is not None:
-                self._jog_gripper_m = max(0.005, min(0.038, float(gripper_m)))
+                grip = float(gripper_m)
+                if math.isfinite(grip):
+                    self._jog_gripper_m = max(0.005, min(0.038, grip))
 
     def set_auto_targets(
         self,
@@ -151,12 +175,16 @@ class PlcRuntime:
     ) -> None:
         with self._lock:
             if arm_rad is not None and len(arm_rad) == 6:
-                self._auto_arm_rad = tuple(float(v) for v in arm_rad)
+                parsed = tuple(float(v) for v in arm_rad)
+                if all(math.isfinite(v) for v in parsed):
+                    self._auto_arm_rad = parsed
             if gripper_m is not None:
-                self._auto_gripper_m = (
-                    max(0.005, min(0.038, float(gripper_m[0]))),
-                    max(0.005, min(0.038, float(gripper_m[1]))),
-                )
+                g0, g1 = float(gripper_m[0]), float(gripper_m[1])
+                if math.isfinite(g0) and math.isfinite(g1):
+                    self._auto_gripper_m = (
+                        max(0.005, min(0.038, g0)),
+                        max(0.005, min(0.038, g1)),
+                    )
 
     def inject_physical_jam(self, active: bool) -> None:
         with self._lock:
@@ -164,15 +192,22 @@ class PlcRuntime:
         self._plant.set_physical_jam(active)
 
     def set_thermal_load(self, multiplier: float) -> None:
-        clamped = max(1.0, float(multiplier))
+        val = float(multiplier)
+        if not math.isfinite(val):
+            return
+        clamped = max(1.0, min(_MAX_THERMAL_MULTIPLIER, val))
         with self._lock:
             self._thermal_load_multiplier = clamped
         self._plant.set_thermal_load_multiplier(clamped)
 
     def update_analytics(self, *, oee: float, anomaly_score: float, is_anomaly: bool) -> None:
+        oee_f = float(oee)
+        score_f = float(anomaly_score)
+        if not (math.isfinite(oee_f) and math.isfinite(score_f)):
+            return
         with self._lock:
-            self._oee = float(oee)
-            self._anomaly_score = float(anomaly_score)
+            self._oee = max(0.0, min(1.0, oee_f))
+            self._anomaly_score = score_f
             self._is_anomaly = bool(is_anomaly)
 
     def _physical_fault_cleared_locked(self, sensors: PlantSensorFrame) -> bool:
@@ -182,18 +217,25 @@ class PlcRuntime:
             and not sensors.unexpected_arm_contact
         )
 
-    def _process_command_locked(self, cmd: ControlCommand, sensors: PlantSensorFrame) -> None:
-        if cmd.belt_speed_sp_mps is not None:
+    def _apply_command_payload_locked(self, cmd: ControlCommand) -> None:
+        if cmd.belt_speed_sp_mps is not None and math.isfinite(cmd.belt_speed_sp_mps):
             self._belt_speed_sp_mps = max(
                 0.0, min(self._cfg.max_belt_speed_mps, float(cmd.belt_speed_sp_mps))
             )
         if cmd.pusher_override is not None:
             self._pusher_override = bool(cmd.pusher_override)
         if cmd.jog_arm_rad is not None and len(cmd.jog_arm_rad) == 6:
-            self._jog_arm_rad = tuple(float(v) for v in cmd.jog_arm_rad)
-        if cmd.jog_gripper_m is not None:
+            parsed = tuple(float(v) for v in cmd.jog_arm_rad)
+            if all(math.isfinite(v) for v in parsed):
+                self._jog_arm_rad = parsed
+        if cmd.jog_gripper_m is not None and math.isfinite(cmd.jog_gripper_m):
             self._jog_gripper_m = max(0.005, min(0.038, float(cmd.jog_gripper_m)))
 
+    def _process_command_locked(self, cmd: ControlCommand, sensors: PlantSensorFrame) -> None:
+        if cmd.command in _INTERNAL_ONLY_COMMANDS:
+            return
+        self._apply_command_payload_locked(cmd)
+        prev_state = self._sm.state
         try:
             self._sm.apply(
                 cmd.command,
@@ -203,6 +245,37 @@ class PlcRuntime:
             )
         except InvalidTransitionError:
             return
+        if self._sm.state == LineState.PAUSE and prev_state != LineState.PAUSE:
+            self._pause_arm_rad = sensors.arm_qpos_rad
+            self._pause_gripper_m = sensors.gripper_qpos_m
+
+    def _drain_and_process_commands_locked(
+        self, commands: list[ControlCommand], sensors: PlantSensorFrame
+    ) -> None:
+        if any(cmd.command == StationCommand.E_STOP for cmd in commands):
+            self._process_command_locked(
+                ControlCommand(command=StationCommand.E_STOP, source="priority"), sensors
+            )
+            return
+
+        stop_seen = False
+        for cmd in commands:
+            if cmd.command == StationCommand.STOP:
+                stop_seen = True
+                self._process_command_locked(cmd, sensors)
+                continue
+            if stop_seen and cmd.command in _MOTION_ENABLING_COMMANDS:
+                continue
+            self._process_command_locked(cmd, sensors)
+
+    def _active_commanded_belt_speed_locked(self) -> float:
+        if not self._conveyor_enabled:
+            return 0.0
+        if self._sm.state == LineState.AUTO_RUN:
+            return self._belt_speed_sp_mps
+        if self._sm.state == LineState.MANUAL_JOG:
+            return min(self._belt_speed_sp_mps, self._cfg.max_jog_belt_speed_mps)
+        return 0.0
 
     def _detect_physical_faults_locked(self, sensors: PlantSensorFrame, dt_s: float) -> None:
         if not self._safety.chain_ok and self._sm.state != LineState.E_STOP:
@@ -221,8 +294,7 @@ class PlcRuntime:
             self._sm.apply(StationCommand.TRIGGER_FAULT, fault=FaultCode.ROBOT_COLLISION)
             return
 
-        belt_active = self._sm.state == LineState.AUTO_RUN and self._conveyor_enabled
-        cmd_speed = self._belt_speed_sp_mps if belt_active else 0.0
+        cmd_speed = self._active_commanded_belt_speed_locked()
         jammed_sample = cmd_speed > 0.05 and (
             sensors.motor_current_a >= self._cfg.jam_current_threshold_a
             or sensors.belt_speed_mps < 0.25 * cmd_speed
@@ -262,6 +334,8 @@ class PlcRuntime:
     def _build_actuator_frame_locked(self, sensors: PlantSensorFrame) -> ActuatorCommandFrame:
         state = self._sm.state
         cfg = self._plant.cfg
+        open_grip = (cfg.gripper_open_pos, cfg.gripper_open_pos)
+
         if state in (LineState.E_STOP, LineState.FAULT):
             return ActuatorCommandFrame(
                 torque_enable=False,
@@ -272,18 +346,8 @@ class PlcRuntime:
                 gripper_target_m=sensors.gripper_qpos_m,
             )
 
-        if state == LineState.HOMING:
-            return ActuatorCommandFrame(
-                torque_enable=True,
-                engage_brakes=False,
-                conveyor_omega_rads=0.0,
-                pusher_target_m=0.0,
-                arm_target_rad=cfg.home_qpos,
-                gripper_target_m=(cfg.gripper_open_pos, cfg.gripper_open_pos),
-            )
-
         if state == LineState.AUTO_RUN:
-            speed = self._belt_speed_sp_mps if self._conveyor_enabled else 0.0
+            speed = self._active_commanded_belt_speed_locked()
             return ActuatorCommandFrame(
                 torque_enable=True,
                 engage_brakes=False,
@@ -294,41 +358,44 @@ class PlcRuntime:
             )
 
         if state == LineState.MANUAL_JOG:
-            jog_speed = (
-                min(self._belt_speed_sp_mps, self._cfg.max_jog_belt_speed_mps)
-                if self._conveyor_enabled
-                else 0.0
-            )
+            speed = self._active_commanded_belt_speed_locked()
             return ActuatorCommandFrame(
                 torque_enable=True,
                 engage_brakes=False,
-                conveyor_omega_rads=jog_speed / cfg.roller_radius,
+                conveyor_omega_rads=speed / cfg.roller_radius,
                 pusher_target_m=0.21 if self._pusher_override else 0.0,
                 arm_target_rad=self._jog_arm_rad,
                 gripper_target_m=(self._jog_gripper_m, self._jog_gripper_m),
             )
 
-        # INIT / IDLE / PAUSE hold position safely with conveyor stopped.
+        if state == LineState.PAUSE:
+            return ActuatorCommandFrame(
+                torque_enable=True,
+                engage_brakes=False,
+                conveyor_omega_rads=0.0,
+                pusher_target_m=0.0,
+                arm_target_rad=self._pause_arm_rad,
+                gripper_target_m=self._pause_gripper_m,
+            )
+
         return ActuatorCommandFrame(
             torque_enable=True,
             engage_brakes=False,
             conveyor_omega_rads=0.0,
             pusher_target_m=0.0,
-            arm_target_rad=sensors.arm_qpos_rad if state == LineState.PAUSE else cfg.home_qpos,
-            gripper_target_m=sensors.gripper_qpos_m
-            if state == LineState.PAUSE
-            else (cfg.gripper_open_pos, cfg.gripper_open_pos),
+            arm_target_rad=cfg.home_qpos,
+            gripper_target_m=open_grip,
         )
 
     def scan_once(self, *, step_plant: bool = True) -> WorkcellSnapshot:
         """Execute one PLC scan cycle (50 Hz -> 10 MuJoCo 500 Hz physics steps when coupled)."""
         with self._lock:
             sensors = self._bus.latest_sensors()
-            for cmd in self._bus.drain_commands():
-                self._process_command_locked(cmd, sensors)
-
+            commands = self._bus.drain_commands()
+            self._drain_and_process_commands_locked(commands, sensors)
             self._detect_physical_faults_locked(sensors, self._cfg.scan_dt_s)
             self._check_homing_complete_locked(sensors)
+            was_sto = self._sm.state in (LineState.E_STOP, LineState.FAULT)
             actuators = self._build_actuator_frame_locked(sensors)
             self._bus.publish_actuators(actuators)
 
@@ -338,36 +405,56 @@ class PlcRuntime:
         else:
             sensors = self._bus.latest_sensors()
 
+        newly_tripped_sto = False
         with self._lock:
             self._update_part_counters_locked(sensors)
-            # Re-evaluate physical faults after physics advances so STO trips on the same scan.
             self._detect_physical_faults_locked(sensors, 0.0)
-            if self._sm.state in (LineState.E_STOP, LineState.FAULT):
+            now_sto = self._sm.state in (LineState.E_STOP, LineState.FAULT)
+            if now_sto and not was_sto:
+                newly_tripped_sto = True
                 actuators = self._build_actuator_frame_locked(sensors)
                 self._bus.publish_actuators(actuators)
-                if step_plant:
-                    sensors = self._plant.step_once(actuators)
 
-            return self._bus.publish_snapshot(
-                state=self._sm.state,
-                fault=self._sm.fault,
-                safety=self._safety,
-                sensors=sensors,
-                actuators=actuators,
-                total_parts=self._total_parts,
-                good_parts=self._good_parts,
-                rejected_parts=self._rejected_parts,
-                oee=self._oee,
-                anomaly_score=self._anomaly_score,
-                is_anomaly=self._is_anomaly,
+        if newly_tripped_sto and step_plant:
+            sensors = self._plant.step_once(actuators)
+
+        with self._lock:
+            snap_args = (
+                self._sm.state,
+                self._sm.fault,
+                self._safety,
+                self._total_parts,
+                self._good_parts,
+                self._rejected_parts,
+                self._oee,
+                self._anomaly_score,
+                self._is_anomaly,
             )
+
+        return self._bus.publish_snapshot(
+            state=snap_args[0],
+            fault=snap_args[1],
+            safety=snap_args[2],
+            sensors=sensors,
+            actuators=actuators,
+            total_parts=snap_args[3],
+            good_parts=snap_args[4],
+            rejected_parts=snap_args[5],
+            oee=snap_args[6],
+            anomaly_score=snap_args[7],
+            is_anomaly=snap_args[8],
+        )
 
 
 def clamp_i16(value: float) -> int:
+    if not math.isfinite(value):
+        return 0
     return max(-32768, min(32767, round(value)))
 
 
 def clamp_u16(value: float) -> int:
+    if not math.isfinite(value):
+        return 0
     return max(0, min(65535, round(value)))
 
 

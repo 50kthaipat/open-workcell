@@ -15,6 +15,11 @@ from open_workcell.ot import (
     CODE_TO_STATE,
     COIL_ESTOP_CMD,
     COIL_FAULT_RESET_PULSE,
+    FAULT_PULSE_CLEAR_ALL,
+    FAULT_PULSE_JAM_OFF,
+    FAULT_PULSE_JAM_ON,
+    FAULT_PULSE_THERMAL_HIGH,
+    FAULT_PULSE_THERMAL_NORMAL,
     HR_INJECT_PHYSICAL_FAULT,
     IR_BELT_SPEED_MMPS,
     IR_FAULT_CODE,
@@ -34,11 +39,28 @@ TransportKind = Literal["modbus", "opcua"]
 FaultKind = Literal["jam", "overheat", "estop"]
 ClearKind = Literal["jam", "overheat", "reset", "all"]
 
+_HELP_VIA = "OT protocol: modbus | opcua"
+_HELP_HOST = "OT server host."
+_HELP_PORT = "OT server port."
+
 
 def _resolve_port(via: TransportKind, port: int | None) -> int:
     if port is not None:
         return port
     return 5020 if via == "modbus" else 4840
+
+
+def _ensure_modbus_ok(resp: Any, action: str) -> None:
+    if resp.isError():
+        raise RuntimeError(f"Modbus {action} failed: {resp}")
+
+
+async def _wait_fault_pulse_consumed(client: AsyncModbusTcpClient) -> None:
+    for _ in range(40):
+        hr = await client.read_holding_registers(HR_INJECT_PHYSICAL_FAULT, count=1)
+        if not hr.isError() and hr.registers[0] == 0:
+            return
+        await asyncio.sleep(0.02)
 
 
 async def inject_fault_modbus(host: str, port: int, kind: FaultKind) -> None:
@@ -47,11 +69,20 @@ async def inject_fault_modbus(host: str, port: int, kind: FaultKind) -> None:
         raise ConnectionError(f"Failed to connect to Modbus TCP server at {host}:{port}")
     try:
         if kind == "jam":
-            await client.write_register(HR_INJECT_PHYSICAL_FAULT, 1)
+            _ensure_modbus_ok(
+                await client.write_register(HR_INJECT_PHYSICAL_FAULT, FAULT_PULSE_JAM_ON),
+                "write_register(jam)",
+            )
         elif kind == "overheat":
-            await client.write_register(HR_INJECT_PHYSICAL_FAULT, 3)
+            _ensure_modbus_ok(
+                await client.write_register(HR_INJECT_PHYSICAL_FAULT, FAULT_PULSE_THERMAL_HIGH),
+                "write_register(overheat)",
+            )
         elif kind == "estop":
-            await client.write_coil(COIL_ESTOP_CMD, True)
+            _ensure_modbus_ok(
+                await client.write_coil(COIL_ESTOP_CMD, True),
+                "write_coil(estop)",
+            )
     finally:
         client.close()
 
@@ -61,12 +92,31 @@ async def clear_fault_modbus(host: str, port: int, kind: ClearKind) -> None:
     if not await client.connect():
         raise ConnectionError(f"Failed to connect to Modbus TCP server at {host}:{port}")
     try:
-        if kind in ("jam", "all"):
-            await client.write_register(HR_INJECT_PHYSICAL_FAULT, 2)
-        if kind in ("overheat", "all"):
-            await client.write_register(HR_INJECT_PHYSICAL_FAULT, 4)
-        if kind in ("reset", "all"):
-            await client.write_coil(COIL_FAULT_RESET_PULSE, True)
+        if kind == "all":
+            _ensure_modbus_ok(
+                await client.write_register(HR_INJECT_PHYSICAL_FAULT, FAULT_PULSE_CLEAR_ALL),
+                "write_register(clear_all)",
+            )
+            await _wait_fault_pulse_consumed(client)
+            _ensure_modbus_ok(
+                await client.write_coil(COIL_FAULT_RESET_PULSE, True),
+                "write_coil(reset)",
+            )
+        elif kind == "jam":
+            _ensure_modbus_ok(
+                await client.write_register(HR_INJECT_PHYSICAL_FAULT, FAULT_PULSE_JAM_OFF),
+                "write_register(clear_jam)",
+            )
+        elif kind == "overheat":
+            _ensure_modbus_ok(
+                await client.write_register(HR_INJECT_PHYSICAL_FAULT, FAULT_PULSE_THERMAL_NORMAL),
+                "write_register(clear_overheat)",
+            )
+        elif kind == "reset":
+            _ensure_modbus_ok(
+                await client.write_coil(COIL_FAULT_RESET_PULSE, True),
+                "write_coil(reset)",
+            )
     finally:
         client.close()
 
@@ -77,8 +127,7 @@ async def read_status_modbus(host: str, port: int) -> dict[str, Any]:
         raise ConnectionError(f"Failed to connect to Modbus TCP server at {host}:{port}")
     try:
         ir = await client.read_input_registers(0, count=8)
-        if ir.isError():
-            raise RuntimeError("Modbus read_input_registers failed")
+        _ensure_modbus_ok(ir, "read_input_registers")
         regs = ir.registers
         temp_raw = regs[IR_MOTOR_TEMP_DXC]
         temp_signed = temp_raw - 0x10000 if temp_raw >= 0x8000 else temp_raw
@@ -156,9 +205,9 @@ async def read_status_opcua(host: str, port: int) -> dict[str, Any]:
 @fault_app.command("inject")
 def inject_cmd(
     kind: str = typer.Argument(..., help="Fault to inject: jam | overheat | estop"),
-    via: str = typer.Option("modbus", "--via", help="OT protocol: modbus | opcua"),
-    host: str = typer.Option("127.0.0.1", "--host", help="OT server host."),
-    port: int | None = typer.Option(None, "--port", help="OT server port."),
+    via: str = typer.Option("modbus", "--via", help=_HELP_VIA),
+    host: str = typer.Option("127.0.0.1", "--host", help=_HELP_HOST),
+    port: int | None = typer.Option(None, "--port", help=_HELP_PORT),
 ) -> None:
     """Inject a physical plant fault or E-Stop over live Modbus TCP or OPC-UA."""
     if kind not in ("jam", "overheat", "estop"):
@@ -181,9 +230,9 @@ def inject_cmd(
 @fault_app.command("clear")
 def clear_cmd(
     kind: str = typer.Argument("all", help="What to clear: jam | overheat | reset | all"),
-    via: str = typer.Option("modbus", "--via", help="OT protocol: modbus | opcua"),
-    host: str = typer.Option("127.0.0.1", "--host", help="OT server host."),
-    port: int | None = typer.Option(None, "--port", help="OT server port."),
+    via: str = typer.Option("modbus", "--via", help=_HELP_VIA),
+    host: str = typer.Option("127.0.0.1", "--host", help=_HELP_HOST),
+    port: int | None = typer.Option(None, "--port", help=_HELP_PORT),
 ) -> None:
     """Clear an injected physical fault and/or pulse PLC safety reset."""
     if kind not in ("jam", "overheat", "reset", "all"):
@@ -205,9 +254,9 @@ def clear_cmd(
 
 @fault_app.command("status")
 def status_cmd(
-    via: str = typer.Option("modbus", "--via", help="OT protocol: modbus | opcua"),
-    host: str = typer.Option("127.0.0.1", "--host", help="OT server host."),
-    port: int | None = typer.Option(None, "--port", help="OT server port."),
+    via: str = typer.Option("modbus", "--via", help=_HELP_VIA),
+    host: str = typer.Option("127.0.0.1", "--host", help=_HELP_HOST),
+    port: int | None = typer.Option(None, "--port", help=_HELP_PORT),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Read live physical workcell state and motor telemetry over Modbus TCP or OPC-UA."""

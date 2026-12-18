@@ -405,3 +405,185 @@ def test_fault_cli_commands_and_validation(monkeypatch: pytest.MonkeyPatch) -> N
     assert runner.invoke(app, ["fault", "inject", "jam", "--via", "bad"]).exit_code == 2
     assert runner.invoke(app, ["fault", "clear", "bad"]).exit_code == 2
     assert runner.invoke(app, ["fault", "status", "--via", "bad"]).exit_code == 2
+
+
+def test_plc_safety_regressions_priority_estop_stop_home_complete_and_nan() -> None:
+    from open_workcell.core.models import PlantSensorFrame
+    from open_workcell.plc.runtime import clamp_i16, clamp_u16
+
+    assert clamp_i16(float("nan")) == 0
+    assert clamp_i16(float("inf")) == 0
+    assert clamp_u16(float("nan")) == 0
+
+    plant = PhysicsPlant(config=WorkcellConfig())
+    plc = PlcRuntime(plant, PlcConfig(), initial_state=LineState.IDLE)
+
+    # 1. Stale RESET queued before E_STOP in the same scan must NOT undo STO.
+    plant.bus.submit_command(ControlCommand(command=StationCommand.START, source="test"))
+    plc.scan_once(step_plant=True)
+    assert plc.state == LineState.AUTO_RUN
+
+    plant.bus.submit_command(ControlCommand(command=StationCommand.RESET, source="stale"))
+    plant.bus.submit_command(ControlCommand(command=StationCommand.E_STOP, source="safety"))
+    snap = plc.scan_once(step_plant=True)
+    assert snap.state == LineState.E_STOP
+    assert snap.actuators.torque_enable is False
+
+    # 2. External HOME_COMPLETE cannot bypass physical homing tolerance.
+    plant.bus.submit_command(ControlCommand(command=StationCommand.RESET, source="test"))
+    plc.scan_once(step_plant=False)
+    assert plc.state == LineState.HOMING
+    plant.bus.submit_command(ControlCommand(command=StationCommand.HOME_COMPLETE, source="spoof"))
+    # Feed a sensor frame with large arm error; homing must NOT complete.
+    bad_arm_frame = PlantSensorFrame(sim_time_s=0.1, arm_qpos_rad=(1.5, 0.0, 0.0, 0.0, 0.0, 0.0))
+    plant.bus.publish_sensors(bad_arm_frame)
+    snap = plc.scan_once(step_plant=False)
+    assert snap.state == LineState.HOMING
+
+    # 3. Stale START queued alongside STOP in the same scan must NOT start motion.
+    plc2 = PlcRuntime(
+        PhysicsPlant(config=WorkcellConfig()), PlcConfig(), initial_state=LineState.IDLE
+    )
+    plc2.bus.submit_command(ControlCommand(command=StationCommand.START, source="stale"))
+    plc2.bus.submit_command(ControlCommand(command=StationCommand.STOP, source="safety"))
+    snap2 = plc2.scan_once(step_plant=True)
+    assert snap2.state == LineState.IDLE
+
+    # 4. Non-finite inputs must be ignored (never setting max speed or infinite thermal load).
+    plc2.set_belt_speed_setpoint(0.35)
+    plc2.set_belt_speed_setpoint(float("nan"))
+    plc2.set_belt_speed_setpoint(float("inf"))
+    assert plc2.belt_speed_setpoint_mps == pytest.approx(0.35)
+    plc2.set_thermal_load(float("inf"))
+    assert plc2.thermal_load_multiplier == pytest.approx(1.0)
+
+    # 5. Overheat, robot collision, and rising-edge bin-touch counters.
+    plc2.bus.publish_sensors(
+        PlantSensorFrame(
+            sim_time_s=0.2, touch_good_bin_n=1.2, touch_reject_bin_n=0.9, motor_temp_c=40.0
+        )
+    )
+    snap_cnt = plc2.scan_once(step_plant=False)
+    assert snap_cnt.good_parts == 1
+    assert snap_cnt.rejected_parts == 1
+    assert snap_cnt.total_parts == 2
+    # Sustained touch must NOT double-count.
+    snap_cnt2 = plc2.scan_once(step_plant=False)
+    assert snap_cnt2.total_parts == 2
+
+    plc2.bus.publish_sensors(PlantSensorFrame(sim_time_s=0.3, motor_temp_c=90.0))
+    snap_oh = plc2.scan_once(step_plant=False)
+    assert snap_oh.state == LineState.FAULT
+    assert snap_oh.fault == FaultCode.MOTOR_OVERHEAT
+
+
+async def test_cross_protocol_modbus_estop_opcua_reset_clear_all_and_jog_regs() -> None:
+    from open_workcell.cli.fault import (
+        clear_fault_modbus,
+        clear_fault_opcua,
+        inject_fault_modbus,
+        read_status_modbus,
+        read_status_opcua,
+    )
+    from open_workcell.ot import COIL_GRIPPER_CLOSE, HR_JOG_JPOS_START
+
+    plant = PhysicsPlant(config=WorkcellConfig())
+    plc = PlcRuntime(plant, PlcConfig(jam_stall_duration_s=0.16), initial_state=LineState.IDLE)
+    modbus = ModbusOtServer(plc, sync_interval_s=0.015, drive_plc_scan=True)
+    opcua = OpcUaOtServer(plc, sync_interval_s=0.025, drive_plc_scan=False)
+
+    mb_port = await modbus.start()
+    ua_endpoint = await opcua.start()
+    ua_port = int(ua_endpoint.split(":")[2].split("/")[0])
+
+    try:
+        # 1. OPC-UA SendCommand must reject internal-only HOME_COMPLETE and TRIGGER_FAULT.
+        async with Client(url=ua_endpoint) as ua_client:
+            ns = await ua_client.get_namespace_index(OpcUaOtServer.NAMESPACE_URI)
+            workcell = await ua_client.nodes.objects.get_child([f"{ns}:Workcell"])
+            safety = await workcell.get_child([f"{ns}:Safety"])
+            send_cmd = await safety.get_child([f"{ns}:SendCommand"])
+            assert (
+                await safety.call_method(
+                    send_cmd, ua.Variant("HOME_COMPLETE", ua.VariantType.String)
+                )
+                is False
+            )
+            assert (
+                await safety.call_method(
+                    send_cmd, ua.Variant("TRIGGER_FAULT", ua.VariantType.String)
+                )
+                is False
+            )
+
+        # 2. Modbus E-STOP coil -> OPC-UA ResetSafety must cleanly reach IDLE (no infinite loop).
+        await inject_fault_modbus("127.0.0.1", mb_port, "estop")
+        for _ in range(40):
+            if (await read_status_opcua("127.0.0.1", ua_port))["state"] == LineState.E_STOP.value:
+                break
+            await asyncio.sleep(0.02)
+        assert (await read_status_opcua("127.0.0.1", ua_port))["state"] == LineState.E_STOP.value
+
+        await clear_fault_opcua("127.0.0.1", ua_port, "reset")
+        for _ in range(60):
+            if (await read_status_modbus("127.0.0.1", mb_port))["state"] == LineState.IDLE.value:
+                break
+            await asyncio.sleep(0.025)
+        assert (await read_status_modbus("127.0.0.1", mb_port))["state"] == LineState.IDLE.value
+
+        # 3. Inject jam via Modbus -> clear_fault_modbus("all") must clear jam AND reset.
+        mb = AsyncModbusTcpClient("127.0.0.1", port=mb_port)
+        assert await mb.connect()
+        try:
+            await mb.write_register(HR_STATION_CMD, COMMAND_TO_CODE[StationCommand.START])
+            for _ in range(40):
+                if (await read_status_modbus("127.0.0.1", mb_port))[
+                    "state"
+                ] == LineState.AUTO_RUN.value:
+                    break
+                await asyncio.sleep(0.02)
+            await inject_fault_modbus("127.0.0.1", mb_port, "jam")
+            for _ in range(60):
+                if (await read_status_modbus("127.0.0.1", mb_port))[
+                    "state"
+                ] == LineState.FAULT.value:
+                    break
+                await asyncio.sleep(0.025)
+            assert (await read_status_modbus("127.0.0.1", mb_port))[
+                "fault"
+            ] == FaultCode.CONVEYOR_JAM.value
+
+            await clear_fault_modbus("127.0.0.1", mb_port, "all")
+            for _ in range(60):
+                if (await read_status_modbus("127.0.0.1", mb_port))[
+                    "state"
+                ] == LineState.IDLE.value:
+                    break
+                await asyncio.sleep(0.025)
+            assert (await read_status_modbus("127.0.0.1", mb_port))["state"] == LineState.IDLE.value
+            assert plc.jam_injected is False
+
+            # 4. Modbus jog to all-zeros + independent COIL_GRIPPER_CLOSE without clobbering.
+            await mb.write_register(
+                HR_STATION_CMD, COMMAND_TO_CODE[StationCommand.ENTER_MANUAL_JOG]
+            )
+            await mb.write_coil(COIL_GRIPPER_CLOSE, True)
+            await mb.write_registers(HR_JOG_JPOS_START, [0, 0, 0, 0, 0, 0])
+            for _ in range(40):
+                snap = plc.bus.latest_snapshot()
+                if (
+                    snap.state == LineState.MANUAL_JOG
+                    and snap.actuators.arm_target_rad == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    and snap.actuators.gripper_target_m[0] == pytest.approx(0.005)
+                ):
+                    break
+                await asyncio.sleep(0.02)
+            snap = plc.bus.latest_snapshot()
+            assert snap.state == LineState.MANUAL_JOG
+            assert snap.actuators.arm_target_rad == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            assert snap.actuators.gripper_target_m[0] == pytest.approx(0.005)
+        finally:
+            mb.close()
+    finally:
+        await opcua.stop()
+        await modbus.stop()
