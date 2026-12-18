@@ -9,11 +9,14 @@ from typing import Any
 
 import typer
 
+from open_workcell.cli.fault import fault_app
+
 app = typer.Typer(
     name="workcell",
     help="open-workcell v2 CLI for coupled MuJoCo physics and OT/IIoT automation.",
     no_args_is_help=True,
 )
+app.add_typer(fault_app, name="fault")
 
 _REQUIRED_MODULES: tuple[str, ...] = (
     "mujoco",
