@@ -11,6 +11,8 @@ CONVEYOR_DRIVE_JOINT = "conveyor_drive_shaft"
 CONVEYOR_DRIVE_ACTUATOR = "conveyor_motor"
 REJECT_PUSHER_JOINT = "reject_pusher_slide"
 REJECT_PUSHER_ACTUATOR = "reject_pusher"
+JAM_SHOE_JOINT = "jam_shoe_slide"
+JAM_SHOE_ACTUATOR = "jam_shoe"
 
 ARM_JOINT_NAMES: tuple[str, ...] = (
     "shoulder_pan",
@@ -24,6 +26,7 @@ GRIPPER_JOINT_NAMES: tuple[str, ...] = ("finger_left", "finger_right")
 ALL_ACTUATOR_NAMES: tuple[str, ...] = (
     CONVEYOR_DRIVE_ACTUATOR,
     REJECT_PUSHER_ACTUATOR,
+    JAM_SHOE_ACTUATOR,
     *ARM_JOINT_NAMES,
     *GRIPPER_JOINT_NAMES,
 )
@@ -42,9 +45,8 @@ REJECT_BIN_SITE_NAME = "reject_bin_site"
 GOOD_BIN_BODY_NAME = "good_bin"
 REJECT_BIN_BODY_NAME = "reject_bin"
 OVERHEAD_CAM_NAME = "overhead_cam"
-JAM_BLOCK_BODY_NAME = "jam_block"
-JAM_BLOCK_JOINT_NAME = "jam_block_free"
 WORKPIECE_POOL_SIZE = 8
+PHOTOEYE_TRIGGER_MAX_M = 0.135
 
 
 def workpiece_body_name(index: int) -> str:
@@ -55,12 +57,17 @@ def workpiece_joint_name(index: int) -> str:
     return f"workpiece_{index}_free"
 
 
+def is_photoeye_triggered(distance_m: float) -> bool:
+    """Return True when a rangefinder photoeye detects a workpiece across the belt."""
+    return 0.0 < distance_m < PHOTOEYE_TRIGGER_MAX_M
+
+
 @dataclass(frozen=True)
 class WorkcellConfig:
     """SI-unit dimensions and physical tuning for the coupled v2 workcell."""
 
     timestep: float = 0.002
-    conveyor_x: float = 0.45
+    conveyor_x: float = 0.50
     conveyor_top_z: float = 0.30
     roller_count: int = 26
     roller_radius: float = 0.017
@@ -69,84 +76,97 @@ class WorkcellConfig:
     workpiece_half_size: tuple[float, float, float] = (0.025, 0.025, 0.025)
     workpiece_mass: float = 0.16
     conveyor_infeed_y: float = -0.39
-    conveyor_aoi_y: float = -0.05
-    conveyor_reject_y: float = 0.18
+    conveyor_aoi_y: float = -0.16
+    conveyor_reject_y: float = 0.16
     conveyor_pick_y: float = 0.34
-    good_bin_xy: tuple[float, float] = (0.0, 0.45)
-    reject_bin_xy: tuple[float, float] = (0.14, 0.18)
+    good_bin_xy: tuple[float, float] = (0.0, 0.46)
+    reject_bin_xy: tuple[float, float] = (0.27, 0.16)
     bin_floor_z: float = 0.15
-    bin_inner_half_xy: float = 0.125
+    bin_inner_half_xy: float = 0.105
     bin_wall_thickness: float = 0.015
-    bin_wall_height: float = 0.10
+    bin_wall_height: float = 0.095
     gripper_open_pos: float = 0.035
     gripper_closed_pos: float = 0.005
     home_qpos: tuple[float, ...] = (0.0, -0.35, 1.85, math.pi - 1.50, 0.0, 0.0)
 
 
-def _add_box_pair(
-    body: mujoco.MjsBody,
-    name_prefix: str,
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
-    *,
-    pos: list[float],
-    size: list[float],
-    visual_rgba: list[float],
-    collision_rgba: list[float],
-    mass: float | None = None,
-    condim: int | None = None,
-    friction: list[float] | None = None,
-) -> None:
+@dataclass(frozen=True)
+class _GeomClasses:
+    visual: mujoco.MjsDefault
+    collision: mujoco.MjsDefault
+
+
+@dataclass(frozen=True)
+class _BoxSpec:
+    prefix: str
+    pos: list[float]
+    size: list[float]
+    visual_rgba: list[float]
+    collision_rgba: list[float]
+    mass: float | None = None
+    condim: int | None = None
+    friction: list[float] | None = None
+
+
+@dataclass(frozen=True)
+class _CapsuleSpec:
+    prefix: str
+    fromto: list[float]
+    radius: float
+    mass: float
+    visual_rgba: list[float]
+
+
+@dataclass(frozen=True)
+class _BinSpec:
+    name: str
+    site_name: str
+    touch_site_name: str
+    xy: tuple[float, float]
+    color_rgba: list[float]
+
+
+def _add_box_pair(body: mujoco.MjsBody, classes: _GeomClasses, box: _BoxSpec) -> None:
     body.add_geom(
-        visual_class,
-        name=f"{name_prefix}_visual",
+        classes.visual,
+        name=f"{box.prefix}_visual",
         type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=pos,
-        size=size,
-        rgba=visual_rgba,
+        pos=box.pos,
+        size=box.size,
+        rgba=box.visual_rgba,
     )
     geom = body.add_geom(
-        collision_class,
-        name=f"{name_prefix}_col",
+        classes.collision,
+        name=f"{box.prefix}_col",
         type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=pos,
-        size=size,
-        rgba=collision_rgba,
+        pos=box.pos,
+        size=box.size,
+        rgba=box.collision_rgba,
     )
-    if mass is not None:
-        geom.mass = mass
-    if condim is not None:
-        geom.condim = condim
-    if friction is not None:
-        geom.friction = friction
+    if box.mass is not None:
+        geom.mass = box.mass
+    if box.condim is not None:
+        geom.condim = box.condim
+    if box.friction is not None:
+        geom.friction = box.friction
 
 
-def _add_capsule_link(
-    body: mujoco.MjsBody,
-    name_prefix: str,
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
-    *,
-    fromto: list[float],
-    radius: float,
-    mass: float,
-    visual_rgba: list[float],
-) -> None:
+def _add_capsule_link(body: mujoco.MjsBody, classes: _GeomClasses, cap: _CapsuleSpec) -> None:
     body.add_geom(
-        visual_class,
-        name=f"{name_prefix}_visual",
+        classes.visual,
+        name=f"{cap.prefix}_visual",
         type=mujoco.mjtGeom.mjGEOM_CAPSULE,
-        fromto=fromto,
-        size=[radius],
-        rgba=visual_rgba,
+        fromto=cap.fromto,
+        size=[cap.radius],
+        rgba=cap.visual_rgba,
     )
     body.add_geom(
-        collision_class,
-        name=f"{name_prefix}_col",
+        classes.collision,
+        name=f"{cap.prefix}_col",
         type=mujoco.mjtGeom.mjGEOM_CAPSULE,
-        fromto=fromto,
-        size=[radius],
-        mass=mass,
+        fromto=cap.fromto,
+        size=[cap.radius],
+        mass=cap.mass,
         rgba=[0.20, 0.75, 0.35, 0.45],
     )
 
@@ -172,65 +192,48 @@ def _add_position_servo(
     servo.forcerange = forcerange
 
 
-def _add_conveyor_and_pusher(
-    spec: mujoco.MjSpec,
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
+def _add_split_rail(
+    conveyor: mujoco.MjsBody,
+    classes: _GeomClasses,
+    side: str,
+    x_pos: float,
     cfg: WorkcellConfig,
 ) -> None:
-    roller_z = cfg.conveyor_top_z - cfg.roller_radius
     frame_half_len = (cfg.roller_count * cfg.roller_pitch) * 0.5 + 0.03
-    conveyor = spec.worldbody.add_body(name="conveyor_assembly", pos=[cfg.conveyor_x, 0.0, 0.0])
-
-    # Support legs and side rails (left rail split around the reject chute cutout).
-    _add_box_pair(
-        conveyor,
-        "conveyor_base",
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, (roller_z - cfg.roller_radius) * 0.5],
-        size=[cfg.roller_half_width + 0.025, frame_half_len, (roller_z - cfg.roller_radius) * 0.5],
-        visual_rgba=[0.18, 0.21, 0.26, 1.0],
-        collision_rgba=[0.20, 0.65, 0.35, 0.40],
-    )
+    cut_lo = cfg.conveyor_reject_y - 0.07
+    cut_hi = cfg.conveyor_reject_y + 0.07
     rail_z = cfg.conveyor_top_z + 0.022
-    rail_half_h = 0.022
-    rail_x = cfg.roller_half_width + 0.012
-    _add_box_pair(
-        conveyor,
-        "conveyor_rail_right",
-        visual_class,
-        collision_class,
-        pos=[rail_x, 0.0, rail_z],
-        size=[0.008, frame_half_len, rail_half_h],
-        visual_rgba=[0.30, 0.35, 0.42, 1.0],
-        collision_rgba=[0.25, 0.55, 0.90, 0.40],
-    )
-    # Left rail split around reject chute Y in [0.11, 0.25].
-    _add_box_pair(
-        conveyor,
-        "conveyor_rail_left_upstream",
-        visual_class,
-        collision_class,
-        pos=[-rail_x, -0.19, rail_z],
-        size=[0.008, 0.30, rail_half_h],
-        visual_rgba=[0.30, 0.35, 0.42, 1.0],
-        collision_rgba=[0.25, 0.55, 0.90, 0.40],
-    )
-    _add_box_pair(
-        conveyor,
-        "conveyor_rail_left_downstream",
-        visual_class,
-        collision_class,
-        pos=[-rail_x, 0.37, rail_z],
-        size=[0.008, 0.12, rail_half_h],
-        visual_rgba=[0.30, 0.35, 0.42, 1.0],
-        collision_rgba=[0.25, 0.55, 0.90, 0.40],
-    )
+    rail_h = 0.022
 
-    # 20 mechanically coupled MDR rollers driven by roller_0 (`conveyor_drive_shaft`).
-    # Axis [-1, 0, 0] ensures positive angular velocity omega > 0 rolls parts along +Y.
+    up_center = 0.5 * (-frame_half_len + cut_lo)
+    up_half = 0.5 * (cut_lo - (-frame_half_len))
+    dn_center = 0.5 * (cut_hi + frame_half_len)
+    dn_half = 0.5 * (frame_half_len - cut_hi)
+
+    for suffix, y_c, y_h in (("upstream", up_center, up_half), ("downstream", dn_center, dn_half)):
+        _add_box_pair(
+            conveyor,
+            classes,
+            _BoxSpec(
+                prefix=f"conveyor_rail_{side}_{suffix}",
+                pos=[x_pos, y_c, rail_z],
+                size=[0.008, y_h, rail_h],
+                visual_rgba=[0.30, 0.35, 0.42, 1.0],
+                collision_rgba=[0.25, 0.55, 0.90, 0.40],
+            ),
+        )
+
+
+def _add_conveyor_rollers(
+    spec: mujoco.MjSpec,
+    conveyor: mujoco.MjsBody,
+    classes: _GeomClasses,
+    cfg: WorkcellConfig,
+) -> float:
+    roller_z = cfg.conveyor_top_z - cfg.roller_radius
     y_start = -0.5 * (cfg.roller_count - 1) * cfg.roller_pitch
+
+    # Axis [-1, 0, 0] ensures positive omega rolls workpieces along +Y.
     for idx in range(cfg.roller_count):
         y_pos = y_start + idx * cfg.roller_pitch
         joint_name = CONVEYOR_DRIVE_JOINT if idx == 0 else f"conveyor_roller_{idx}_joint"
@@ -243,7 +246,7 @@ def _add_conveyor_and_pusher(
             damping=[0.15 if idx == 0 else 0.005, 0.0, 0.0],
         )
         roller_body.add_geom(
-            visual_class,
+            classes.visual,
             name=f"conveyor_roller_{idx}_visual",
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[cfg.roller_radius, cfg.roller_half_width],
@@ -251,7 +254,7 @@ def _add_conveyor_and_pusher(
             rgba=[0.52, 0.56, 0.62, 1.0] if idx % 2 == 0 else [0.44, 0.48, 0.54, 1.0],
         )
         roller_body.add_geom(
-            collision_class,
+            classes.collision,
             name=f"conveyor_roller_{idx}_col",
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[cfg.roller_radius, cfg.roller_half_width],
@@ -281,8 +284,18 @@ def _add_conveyor_and_pusher(
     drive_motor.ctrlrange = [0.0, 36.36]
     drive_motor.forcelimited = True
     drive_motor.forcerange = [-45.0, 45.0]
+    return y_start
 
-    # Elastomer-mounted motor housing for real physical vibration readout via accelerometer.
+
+def _add_motor_mount(
+    spec: mujoco.MjSpec,
+    conveyor: mujoco.MjsBody,
+    classes: _GeomClasses,
+    cfg: WorkcellConfig,
+    y_start: float,
+) -> None:
+    roller_z = cfg.conveyor_top_z - cfg.roller_radius
+    rail_x = cfg.roller_half_width + 0.012
     motor_mount = conveyor.add_body(
         name="conveyor_motor_mount", pos=[rail_x + 0.06, y_start, roller_z]
     )
@@ -290,6 +303,7 @@ def _add_conveyor_and_pusher(
         name="motor_mount_vib_y",
         type=mujoco.mjtJoint.mjJNT_SLIDE,
         axis=[0.0, 1.0, 0.0],
+        armature=0.05,
         stiffness=8000.0,
         damping=[12.0, 0.0, 0.0],
         range=[-0.008, 0.008],
@@ -298,20 +312,22 @@ def _add_conveyor_and_pusher(
         name="motor_mount_vib_z",
         type=mujoco.mjtJoint.mjJNT_SLIDE,
         axis=[0.0, 0.0, 1.0],
+        armature=0.05,
         stiffness=8000.0,
         damping=[12.0, 0.0, 0.0],
         range=[-0.008, 0.008],
     )
     _add_box_pair(
         motor_mount,
-        "conveyor_motor_housing",
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, 0.0],
-        size=[0.045, 0.055, 0.045],
-        mass=1.8,
-        visual_rgba=[0.16, 0.36, 0.56, 1.0],
-        collision_rgba=[0.90, 0.55, 0.15, 0.45],
+        classes,
+        _BoxSpec(
+            prefix="conveyor_motor_housing",
+            pos=[0.0, 0.0, 0.0],
+            size=[0.045, 0.055, 0.045],
+            mass=1.8,
+            visual_rgba=[0.16, 0.36, 0.56, 1.0],
+            collision_rgba=[0.90, 0.55, 0.15, 0.45],
+        ),
     )
     motor_mount.add_site(
         name="motor_mount_accel_site",
@@ -321,9 +337,54 @@ def _add_conveyor_and_pusher(
         size=[0.008],
         rgba=[0.15, 0.80, 0.90, 0.40],
     )
-    spec.add_exclude(bodyname1="conveyor_assembly", bodyname2="conveyor_motor_mount")
 
-    # Pneumatic reject pusher sliding along -X across the conveyor at Y = conveyor_reject_y.
+    # Eccentric motor rotor coupled 1:1 to drive shaft so real centripetal forces shake the mount.
+    rotor = motor_mount.add_body(name="conveyor_motor_rotor", pos=[0.0, 0.0, 0.0])
+    rotor.add_joint(
+        name="motor_rotor_spin",
+        type=mujoco.mjtJoint.mjJNT_HINGE,
+        axis=[-1.0, 0.0, 0.0],
+        armature=0.005,
+        damping=[0.002, 0.0, 0.0],
+    )
+    rotor.add_geom(
+        classes.visual,
+        name="motor_rotor_visual",
+        type=mujoco.mjtGeom.mjGEOM_SPHERE,
+        pos=[0.0, 0.012, 0.0],
+        size=[0.010],
+        rgba=[0.85, 0.75, 0.25, 1.0],
+    )
+    rotor.add_geom(
+        classes.collision,
+        name="motor_rotor_col",
+        type=mujoco.mjtGeom.mjGEOM_SPHERE,
+        pos=[0.0, 0.012, 0.0],
+        size=[0.010],
+        mass=0.22,
+        rgba=[0.85, 0.75, 0.25, 0.45],
+    )
+    eq_rotor = spec.add_equality(
+        name="eq_motor_rotor",
+        type=mujoco.mjtEq.mjEQ_JOINT,
+        name1="motor_rotor_spin",
+        name2=CONVEYOR_DRIVE_JOINT,
+    )
+    eq_rotor.data = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    spec.add_exclude(bodyname1="conveyor_assembly", bodyname2="conveyor_motor_mount")
+    spec.add_exclude(bodyname1="conveyor_motor_mount", bodyname2="conveyor_motor_rotor")
+    spec.add_exclude(bodyname1="conveyor_assembly", bodyname2="conveyor_motor_rotor")
+
+
+def _add_pusher_and_jam_shoe(
+    spec: mujoco.MjSpec,
+    conveyor: mujoco.MjsBody,
+    classes: _GeomClasses,
+    cfg: WorkcellConfig,
+    y_start: float,
+) -> None:
+    rail_x = cfg.roller_half_width + 0.012
     pusher = conveyor.add_body(
         name="reject_pusher_body",
         pos=[rail_x + 0.025, cfg.conveyor_reject_y, cfg.conveyor_top_z + 0.028],
@@ -332,29 +393,31 @@ def _add_conveyor_and_pusher(
         name=REJECT_PUSHER_JOINT,
         type=mujoco.mjtJoint.mjJNT_SLIDE,
         axis=[-1.0, 0.0, 0.0],
-        range=[0.0, 0.18],
+        range=[0.0, 0.22],
         armature=0.05,
         damping=[8.0, 0.0, 0.0],
     )
     _add_box_pair(
         pusher,
-        "reject_pusher_pad",
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, 0.0],
-        size=[0.012, 0.032, 0.022],
-        mass=0.45,
-        condim=4,
-        friction=[0.7, 0.02, 0.001],
-        visual_rgba=[0.85, 0.32, 0.16, 1.0],
-        collision_rgba=[0.95, 0.45, 0.15, 0.45],
+        classes,
+        _BoxSpec(
+            prefix="reject_pusher_pad",
+            pos=[0.0, 0.0, 0.0],
+            size=[0.012, 0.032, 0.022],
+            mass=0.45,
+            condim=4,
+            friction=[0.7, 0.02, 0.001],
+            visual_rgba=[0.85, 0.32, 0.16, 1.0],
+            collision_rgba=[0.95, 0.45, 0.15, 0.45],
+        ),
     )
+    # Oversize touch site by +4 mm tangentially so corner contacts on the pad face always register.
     pusher.add_site(
         name="pusher_face_touch_site",
         group=4,
         type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=[-0.014, 0.0, 0.0],
-        size=[0.004, 0.030, 0.020],
+        pos=[-0.012, 0.0, 0.0],
+        size=[0.006, 0.036, 0.026],
         rgba=[0.95, 0.35, 0.20, 0.35],
     )
     spec.add_exclude(bodyname1="conveyor_assembly", bodyname2="reject_pusher_body")
@@ -362,12 +425,82 @@ def _add_conveyor_and_pusher(
         spec,
         REJECT_PUSHER_ACTUATOR,
         target=REJECT_PUSHER_JOINT,
-        kp=1800.0,
-        ctrlrange=[0.0, 0.18],
-        forcerange=[-120.0, 120.0],
+        kp=160.0,
+        ctrlrange=[0.0, 0.22],
+        forcerange=[-16.0, 16.0],
     )
 
-    # Photoeye rangefinder sites aiming along -X at workpiece mid-height.
+    # Physical 1-DoF friction jam shoe clamping 7 rollers beneath roller_12 to stall drive train.
+    roller_z = cfg.conveyor_top_z - cfg.roller_radius
+    jam_y = y_start + 12 * cfg.roller_pitch
+    jam_shoe = conveyor.add_body(
+        name="jam_shoe_body",
+        pos=[0.0, jam_y, roller_z - cfg.roller_radius - 0.016],
+    )
+    jam_shoe.add_joint(
+        name=JAM_SHOE_JOINT,
+        type=mujoco.mjtJoint.mjJNT_SLIDE,
+        axis=[0.0, 0.0, 1.0],
+        range=[0.0, 0.018],
+        armature=0.05,
+        damping=[20.0, 0.0, 0.0],
+    )
+    _add_box_pair(
+        jam_shoe,
+        classes,
+        _BoxSpec(
+            prefix="jam_shoe_pad",
+            pos=[0.0, 0.0, 0.0],
+            size=[0.065, 0.130, 0.008],
+            mass=1.2,
+            condim=4,
+            friction=[3.0, 0.05, 0.002],
+            visual_rgba=[0.78, 0.18, 0.18, 1.0],
+            collision_rgba=[0.95, 0.20, 0.20, 0.50],
+        ),
+    )
+    spec.add_exclude(bodyname1="conveyor_assembly", bodyname2="jam_shoe_body")
+    _add_position_servo(
+        spec,
+        JAM_SHOE_ACTUATOR,
+        target=JAM_SHOE_JOINT,
+        kp=120000.0,
+        ctrlrange=[0.0, 0.018],
+        forcerange=[-2400.0, 2400.0],
+    )
+
+
+def _add_conveyor_system(
+    spec: mujoco.MjSpec,
+    classes: _GeomClasses,
+    cfg: WorkcellConfig,
+) -> None:
+    roller_z = cfg.conveyor_top_z - cfg.roller_radius
+    frame_half_len = (cfg.roller_count * cfg.roller_pitch) * 0.5 + 0.03
+    conveyor = spec.worldbody.add_body(name="conveyor_assembly", pos=[cfg.conveyor_x, 0.0, 0.0])
+
+    # Keep base below jam_shoe travel envelope.
+    base_top_z = roller_z - cfg.roller_radius - 0.030
+    _add_box_pair(
+        conveyor,
+        classes,
+        _BoxSpec(
+            prefix="conveyor_base",
+            pos=[0.0, 0.0, base_top_z * 0.5],
+            size=[cfg.roller_half_width + 0.025, frame_half_len, base_top_z * 0.5],
+            visual_rgba=[0.18, 0.21, 0.26, 1.0],
+            collision_rgba=[0.20, 0.65, 0.35, 0.40],
+        ),
+    )
+
+    rail_x = cfg.roller_half_width + 0.012
+    _add_split_rail(conveyor, classes, "right", rail_x, cfg)
+    _add_split_rail(conveyor, classes, "left", -rail_x, cfg)
+
+    y_start = _add_conveyor_rollers(spec, conveyor, classes, cfg)
+    _add_motor_mount(spec, conveyor, classes, cfg, y_start)
+    _add_pusher_and_jam_shoe(spec, conveyor, classes, cfg, y_start)
+
     pe_coords = (
         ("pe_infeed", cfg.conveyor_infeed_y),
         ("pe_aoi", cfg.conveyor_aoi_y),
@@ -397,14 +530,9 @@ def _add_conveyor_and_pusher(
 
 def _add_bin(
     spec: mujoco.MjSpec,
-    name: str,
-    site_name: str,
-    touch_site_name: str,
-    xy: tuple[float, float],
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
+    classes: _GeomClasses,
     cfg: WorkcellConfig,
-    color_rgba: list[float],
+    bin_spec: _BinSpec,
 ) -> None:
     inner = cfg.bin_inner_half_xy
     wall_t = cfg.bin_wall_thickness
@@ -414,18 +542,21 @@ def _add_bin(
     wall_center_z = cfg.bin_floor_z + wall_half_z
     wall_offset = inner + wall_t * 0.5
 
-    bin_body = spec.worldbody.add_body(name=name, pos=[xy[0], xy[1], 0.0])
+    bin_body = spec.worldbody.add_body(
+        name=bin_spec.name, pos=[bin_spec.xy[0], bin_spec.xy[1], 0.0]
+    )
     wall_col_rgba = [0.25, 0.55, 0.90, 0.45]
 
     _add_box_pair(
         bin_body,
-        f"{name}_bottom",
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, floor_half_z],
-        size=[outer, outer, floor_half_z],
-        visual_rgba=color_rgba,
-        collision_rgba=[0.20, 0.75, 0.35, 0.45],
+        classes,
+        _BoxSpec(
+            prefix=f"{bin_spec.name}_bottom",
+            pos=[0.0, 0.0, floor_half_z],
+            size=[outer, outer, floor_half_z],
+            visual_rgba=bin_spec.color_rgba,
+            collision_rgba=[0.20, 0.75, 0.35, 0.45],
+        ),
     )
     wall_specs = (
         ("wall_front", [wall_offset, 0.0, wall_center_z], [wall_t * 0.5, outer, wall_half_z]),
@@ -436,18 +567,19 @@ def _add_bin(
     for suffix, w_pos, w_size in wall_specs:
         _add_box_pair(
             bin_body,
-            f"{name}_{suffix}",
-            visual_class,
-            collision_class,
-            pos=w_pos,
-            size=w_size,
-            visual_rgba=color_rgba,
-            collision_rgba=wall_col_rgba,
+            classes,
+            _BoxSpec(
+                prefix=f"{bin_spec.name}_{suffix}",
+                pos=w_pos,
+                size=w_size,
+                visual_rgba=bin_spec.color_rgba,
+                collision_rgba=wall_col_rgba,
+            ),
         )
 
     place_z = cfg.bin_floor_z + cfg.workpiece_half_size[2] + 0.015
     bin_body.add_site(
-        name=site_name,
+        name=bin_spec.site_name,
         group=4,
         type=mujoco.mjtGeom.mjGEOM_BOX,
         pos=[0.0, 0.0, place_z],
@@ -455,175 +587,27 @@ def _add_bin(
         rgba=[0.15, 0.80, 0.85, 0.35],
     )
     bin_body.add_site(
-        name=touch_site_name,
+        name=bin_spec.touch_site_name,
         group=4,
         type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=[0.0, 0.0, cfg.bin_floor_z + 0.004],
-        size=[inner - 0.005, inner - 0.005, 0.006],
+        pos=[0.0, 0.0, cfg.bin_floor_z],
+        size=[inner, inner, 0.008],
         rgba=[0.20, 0.85, 0.55, 0.30],
     )
 
 
-def _add_robot_arm(
-    spec: mujoco.MjSpec,
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
-) -> None:
-    pedestal = spec.worldbody.add_body(name="robot_pedestal", pos=[0.0, 0.0, 0.0])
-    pedestal.add_geom(
-        visual_class,
-        name="pedestal_visual",
-        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-        pos=[0.0, 0.0, 0.15],
-        size=[0.10, 0.15],
-        rgba=[0.22, 0.25, 0.30, 1.0],
-    )
-    pedestal.add_geom(
-        collision_class,
-        name="pedestal_col",
-        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-        pos=[0.0, 0.0, 0.15],
-        size=[0.10, 0.15],
-        rgba=[0.20, 0.75, 0.35, 0.45],
-    )
-
-    pan_range = [-math.pi, math.pi]
-    lift_range = [-2.4, 2.4]
-    elbow_range = [0.15, 2.75]
-    wrist1_range = [-2.8, 2.8]
-    wrist2_range = [-1.5, 1.5]
-    wrist3_range = [-math.pi, math.pi]
-
-    pan_body = pedestal.add_body(name="shoulder_pan_link", pos=[0.0, 0.0, 0.30])
-    pan_body.add_joint(
-        name="shoulder_pan",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 0.0, 1.0],
-        range=pan_range,
-        armature=0.10,
-        damping=[4.0, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        pan_body,
-        "shoulder_pan",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.08],
-        radius=0.065,
-        mass=2.2,
-        visual_rgba=[0.88, 0.45, 0.14, 1.0],
-    )
-
-    lift_body = pan_body.add_body(name="upper_arm_link", pos=[0.0, 0.0, 0.08])
-    lift_body.add_joint(
-        name="shoulder_lift",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 1.0, 0.0],
-        range=lift_range,
-        armature=0.10,
-        damping=[4.0, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        lift_body,
-        "upper_arm",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.42],
-        radius=0.050,
-        mass=2.8,
-        visual_rgba=[0.82, 0.85, 0.88, 1.0],
-    )
-
-    elbow_body = lift_body.add_body(name="forearm_link", pos=[0.0, 0.0, 0.42])
-    elbow_body.add_joint(
-        name="elbow",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 1.0, 0.0],
-        range=elbow_range,
-        armature=0.08,
-        damping=[3.0, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        elbow_body,
-        "forearm",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.38],
-        radius=0.042,
-        mass=1.9,
-        visual_rgba=[0.88, 0.45, 0.14, 1.0],
-    )
-
-    wrist1_body = elbow_body.add_body(name="wrist_1_link", pos=[0.0, 0.0, 0.38])
-    wrist1_body.add_joint(
-        name="wrist_1",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 1.0, 0.0],
-        range=wrist1_range,
-        armature=0.04,
-        damping=[1.5, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        wrist1_body,
-        "wrist_1",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.06],
-        radius=0.036,
-        mass=0.8,
-        visual_rgba=[0.30, 0.33, 0.38, 1.0],
-    )
-
-    wrist2_body = wrist1_body.add_body(name="wrist_2_link", pos=[0.0, 0.0, 0.06])
-    wrist2_body.add_joint(
-        name="wrist_2",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[1.0, 0.0, 0.0],
-        range=wrist2_range,
-        armature=0.04,
-        damping=[1.5, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        wrist2_body,
-        "wrist_2",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.05],
-        radius=0.032,
-        mass=0.6,
-        visual_rgba=[0.82, 0.85, 0.88, 1.0],
-    )
-
-    wrist3_body = wrist2_body.add_body(name="wrist_3_link", pos=[0.0, 0.0, 0.05])
-    wrist3_body.add_joint(
-        name="wrist_3",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 0.0, 1.0],
-        range=wrist3_range,
-        armature=0.02,
-        damping=[0.8, 0.0, 0.0],
-    )
-    _add_capsule_link(
-        wrist3_body,
-        "wrist_3",
-        visual_class,
-        collision_class,
-        fromto=[0.0, 0.0, 0.0, 0.0, 0.0, 0.045],
-        radius=0.028,
-        mass=0.45,
-        visual_rgba=[0.25, 0.28, 0.32, 1.0],
-    )
-
+def _add_parallel_gripper(wrist3_body: mujoco.MjsBody, classes: _GeomClasses) -> None:
     _add_box_pair(
         wrist3_body,
-        "gripper_palm",
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, 0.062],
-        size=[0.022, 0.055, 0.014],
-        mass=0.30,
-        visual_rgba=[0.18, 0.20, 0.24, 1.0],
-        collision_rgba=[0.95, 0.55, 0.15, 0.45],
+        classes,
+        _BoxSpec(
+            prefix="gripper_palm",
+            pos=[0.0, 0.0, 0.062],
+            size=[0.022, 0.055, 0.014],
+            mass=0.30,
+            visual_rgba=[0.18, 0.20, 0.24, 1.0],
+            collision_rgba=[0.95, 0.55, 0.15, 0.45],
+        ),
     )
     wrist3_body.add_site(
         name=EE_SITE_NAME,
@@ -650,37 +634,181 @@ def _add_robot_arm(
         )
         _add_box_pair(
             f_body,
-            finger_name,
-            visual_class,
-            collision_class,
-            pos=[0.0, 0.0, 0.034],
-            size=[0.018, 0.008, 0.034],
-            mass=0.08,
-            condim=4,
-            friction=[1.2, 0.02, 0.001],
-            visual_rgba=[0.85, 0.72, 0.15, 1.0],
-            collision_rgba=[0.90, 0.80, 0.15, 0.50],
+            classes,
+            _BoxSpec(
+                prefix=finger_name,
+                pos=[0.0, 0.0, 0.034],
+                size=[0.018, 0.008, 0.034],
+                mass=0.08,
+                condim=4,
+                friction=[1.2, 0.02, 0.001],
+                visual_rgba=[0.85, 0.72, 0.15, 1.0],
+                collision_rgba=[0.90, 0.80, 0.15, 0.50],
+            ),
         )
+        # Oversize touch site by +4 mm on X and Z so corner grasp contacts register reliably.
         f_body.add_site(
             name=f"touch_{finger_name}_site",
             group=4,
             type=mujoco.mjtGeom.mjGEOM_BOX,
             pos=[0.0, pad_y, 0.034],
-            size=[0.016, 0.003, 0.030],
+            size=[0.022, 0.006, 0.038],
             rgba=[0.95, 0.80, 0.20, 0.35],
         )
 
-    arm_servo_configs = (
-        ("shoulder_pan", 3000.0, pan_range, [-180.0, 180.0]),
-        ("shoulder_lift", 6000.0, lift_range, [-240.0, 240.0]),
-        ("elbow", 5000.0, elbow_range, [-200.0, 200.0]),
-        ("wrist_1", 1800.0, wrist1_range, [-90.0, 90.0]),
-        ("wrist_2", 1800.0, wrist2_range, [-90.0, 90.0]),
-        ("wrist_3", 1000.0, wrist3_range, [-60.0, 60.0]),
-    )
-    for j_name, kp, j_range, f_range in arm_servo_configs:
-        _add_position_servo(spec, j_name, kp=kp, ctrlrange=j_range, forcerange=f_range)
 
+def _add_robot_arm(spec: mujoco.MjSpec, classes: _GeomClasses) -> None:
+    pedestal = spec.worldbody.add_body(name="robot_pedestal", pos=[0.0, 0.0, 0.0])
+    pedestal.add_geom(
+        classes.visual,
+        name="pedestal_visual",
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        pos=[0.0, 0.0, 0.15],
+        size=[0.10, 0.15],
+        rgba=[0.22, 0.25, 0.30, 1.0],
+    )
+    pedestal.add_geom(
+        classes.collision,
+        name="pedestal_col",
+        type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+        pos=[0.0, 0.0, 0.15],
+        size=[0.10, 0.15],
+        rgba=[0.20, 0.75, 0.35, 0.45],
+    )
+
+    link_defs = (
+        (
+            "shoulder_pan_link",
+            "shoulder_pan",
+            [0.0, 0.0, 0.30],
+            [0.0, 0.0, 1.0],
+            [-math.pi, math.pi],
+            0.10,
+            4.0,
+            0.08,
+            0.065,
+            2.2,
+            [0.88, 0.45, 0.14, 1.0],
+            3000.0,
+            [-180.0, 180.0],
+        ),
+        (
+            "upper_arm_link",
+            "shoulder_lift",
+            [0.0, 0.0, 0.08],
+            [0.0, 1.0, 0.0],
+            [-2.4, 2.4],
+            0.10,
+            4.0,
+            0.42,
+            0.050,
+            2.8,
+            [0.82, 0.85, 0.88, 1.0],
+            6000.0,
+            [-240.0, 240.0],
+        ),
+        (
+            "forearm_link",
+            "elbow",
+            [0.0, 0.0, 0.42],
+            [0.0, 1.0, 0.0],
+            [0.15, 2.75],
+            0.08,
+            3.0,
+            0.38,
+            0.042,
+            1.9,
+            [0.88, 0.45, 0.14, 1.0],
+            5000.0,
+            [-200.0, 200.0],
+        ),
+        (
+            "wrist_1_link",
+            "wrist_1",
+            [0.0, 0.0, 0.38],
+            [0.0, 1.0, 0.0],
+            [-2.8, 2.8],
+            0.04,
+            1.5,
+            0.06,
+            0.036,
+            0.8,
+            [0.30, 0.33, 0.38, 1.0],
+            1800.0,
+            [-90.0, 90.0],
+        ),
+        (
+            "wrist_2_link",
+            "wrist_2",
+            [0.0, 0.0, 0.06],
+            [1.0, 0.0, 0.0],
+            [-1.5, 1.5],
+            0.04,
+            1.5,
+            0.05,
+            0.032,
+            0.6,
+            [0.82, 0.85, 0.88, 1.0],
+            1800.0,
+            [-90.0, 90.0],
+        ),
+        (
+            "wrist_3_link",
+            "wrist_3",
+            [0.0, 0.0, 0.05],
+            [0.0, 0.0, 1.0],
+            [-math.pi, math.pi],
+            0.02,
+            0.8,
+            0.045,
+            0.028,
+            0.45,
+            [0.25, 0.28, 0.32, 1.0],
+            1000.0,
+            [-60.0, 60.0],
+        ),
+    )
+
+    parent = pedestal
+    for (
+        body_name,
+        joint_name,
+        pos,
+        axis,
+        j_range,
+        armature,
+        damping,
+        length,
+        radius,
+        mass,
+        rgba,
+        kp,
+        f_range,
+    ) in link_defs:
+        link = parent.add_body(name=body_name, pos=pos)
+        link.add_joint(
+            name=joint_name,
+            type=mujoco.mjtJoint.mjJNT_HINGE,
+            axis=axis,
+            range=j_range,
+            armature=armature,
+            damping=[damping, 0.0, 0.0],
+        )
+        _add_capsule_link(
+            link,
+            classes,
+            _CapsuleSpec(
+                prefix=joint_name,
+                fromto=[0.0, 0.0, 0.0, 0.0, 0.0, length],
+                radius=radius,
+                mass=mass,
+                visual_rgba=rgba,
+            ),
+        )
+        _add_position_servo(spec, joint_name, kp=kp, ctrlrange=j_range, forcerange=f_range)
+        parent = link
+
+    _add_parallel_gripper(parent, classes)
     for finger_name in GRIPPER_JOINT_NAMES:
         _add_position_servo(
             spec,
@@ -706,13 +834,11 @@ def _add_robot_arm(
         spec.add_exclude(bodyname1=body_a, bodyname2=body_b)
 
 
-def _add_workpiece_pool_and_jam_block(
+def _add_workpiece_pool(
     spec: mujoco.MjSpec,
-    visual_class: mujoco.MjsDefault,
-    collision_class: mujoco.MjsDefault,
+    classes: _GeomClasses,
     cfg: WorkcellConfig,
 ) -> None:
-    # Slot 0 spawns at infeed; slots 1..7 park cleanly off-table until spawned by PartFeeder.
     spawn_z = cfg.conveyor_top_z + cfg.workpiece_half_size[2] + 0.001
     for idx in range(WORKPIECE_POOL_SIZE):
         pos = (
@@ -724,34 +850,18 @@ def _add_workpiece_pool_and_jam_block(
         wp.add_joint(name=workpiece_joint_name(idx), type=mujoco.mjtJoint.mjJNT_FREE)
         _add_box_pair(
             wp,
-            workpiece_body_name(idx),
-            visual_class,
-            collision_class,
-            pos=[0.0, 0.0, 0.0],
-            size=list(cfg.workpiece_half_size),
-            mass=cfg.workpiece_mass,
-            condim=4,
-            friction=[0.90, 0.02, 0.001],
-            visual_rgba=[0.92, 0.82, 0.24, 1.0],
-            collision_rgba=[0.20, 0.75, 0.35, 0.50],
+            classes,
+            _BoxSpec(
+                prefix=workpiece_body_name(idx),
+                pos=[0.0, 0.0, 0.0],
+                size=list(cfg.workpiece_half_size),
+                mass=cfg.workpiece_mass,
+                condim=4,
+                friction=[0.90, 0.02, 0.001],
+                visual_rgba=[0.92, 0.82, 0.24, 1.0],
+                collision_rgba=[0.20, 0.75, 0.35, 0.50],
+            ),
         )
-
-    # Heavy physical jam block parked off-table; wide enough to wedge between both guide rails.
-    jam = spec.worldbody.add_body(name=JAM_BLOCK_BODY_NAME, pos=[-1.8, 0.0, 0.041])
-    jam.add_joint(name=JAM_BLOCK_JOINT_NAME, type=mujoco.mjtJoint.mjJNT_FREE)
-    _add_box_pair(
-        jam,
-        JAM_BLOCK_BODY_NAME,
-        visual_class,
-        collision_class,
-        pos=[0.0, 0.0, 0.0],
-        size=[0.080, 0.045, 0.040],
-        mass=18.0,
-        condim=4,
-        friction=[1.6, 0.05, 0.002],
-        visual_rgba=[0.78, 0.18, 0.18, 1.0],
-        collision_rgba=[0.95, 0.20, 0.20, 0.55],
-    )
 
 
 def _add_sensors(spec: mujoco.MjSpec) -> None:
@@ -763,7 +873,6 @@ def _add_sensors(spec: mujoco.MjSpec) -> None:
             objname=f"{pe_name}_site",
             cutoff=0.17,
         )
-        # intprm[0]=1 outputs scalar hit distance only (MuJoCo 4.x rangefinder data mask).
         rf.intprm = [1, 0, 0]
 
     touch_bindings = (
@@ -791,6 +900,7 @@ def _add_sensors(spec: mujoco.MjSpec) -> None:
     monitored_joints = (
         CONVEYOR_DRIVE_JOINT,
         REJECT_PUSHER_JOINT,
+        JAM_SHOE_JOINT,
         *ARM_JOINT_NAMES,
         *GRIPPER_JOINT_NAMES,
     )
@@ -849,6 +959,7 @@ def build_workcell_spec(config: WorkcellConfig | None = None) -> mujoco.MjSpec:
     collision_class.geom.friction = [0.85, 0.02, 0.001]
     collision_class.geom.solref = [0.005, 1.0]
     collision_class.geom.solimp = [0.95, 0.99, 0.001, 0.5, 2.0]
+    classes = _GeomClasses(visual=visual_class, collision=collision_class)
 
     spec.worldbody.add_geom(
         name="floor",
@@ -872,31 +983,33 @@ def build_workcell_spec(config: WorkcellConfig | None = None) -> mujoco.MjSpec:
         fovy=45.0,
     )
 
-    _add_conveyor_and_pusher(spec, visual_class, collision_class, cfg)
-    _add_robot_arm(spec, visual_class, collision_class)
+    _add_conveyor_system(spec, classes, cfg)
+    _add_robot_arm(spec, classes)
     _add_bin(
         spec,
-        GOOD_BIN_BODY_NAME,
-        GOOD_BIN_SITE_NAME,
-        "good_bin_touch_site",
-        cfg.good_bin_xy,
-        visual_class,
-        collision_class,
+        classes,
         cfg,
-        color_rgba=[0.18, 0.62, 0.34, 1.0],
+        _BinSpec(
+            name=GOOD_BIN_BODY_NAME,
+            site_name=GOOD_BIN_SITE_NAME,
+            touch_site_name="good_bin_touch_site",
+            xy=cfg.good_bin_xy,
+            color_rgba=[0.18, 0.62, 0.34, 1.0],
+        ),
     )
     _add_bin(
         spec,
-        REJECT_BIN_BODY_NAME,
-        REJECT_BIN_SITE_NAME,
-        "reject_bin_touch_site",
-        cfg.reject_bin_xy,
-        visual_class,
-        collision_class,
+        classes,
         cfg,
-        color_rgba=[0.74, 0.22, 0.22, 1.0],
+        _BinSpec(
+            name=REJECT_BIN_BODY_NAME,
+            site_name=REJECT_BIN_SITE_NAME,
+            touch_site_name="reject_bin_touch_site",
+            xy=cfg.reject_bin_xy,
+            color_rgba=[0.74, 0.22, 0.22, 1.0],
+        ),
     )
-    _add_workpiece_pool_and_jam_block(spec, visual_class, collision_class, cfg)
+    _add_workpiece_pool(spec, classes, cfg)
     _add_sensors(spec)
 
     return spec
@@ -907,12 +1020,13 @@ def reset_workcell_to_home(
     data: mujoco.MjData,
     config: WorkcellConfig | None = None,
 ) -> None:
-    """Reset joints, actuators, workpieces, and jam block to nominal startup pose."""
+    """Reset joints, actuators, workpieces, and jam shoe to nominal startup pose."""
     cfg = config or WorkcellConfig()
     mujoco.mj_resetData(model, data)
 
     data.actuator(CONVEYOR_DRIVE_ACTUATOR).ctrl[0] = 0.0
     data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = 0.0
+    data.actuator(JAM_SHOE_ACTUATOR).ctrl[0] = 0.0
 
     for j_name, q_val in zip(ARM_JOINT_NAMES, cfg.home_qpos, strict=True):
         data.joint(j_name).qpos[0] = q_val
@@ -931,7 +1045,6 @@ def reset_workcell_to_home(
         )
         data.joint(workpiece_joint_name(idx)).qpos[:] = [*pos, 1.0, 0.0, 0.0, 0.0]
 
-    data.joint(JAM_BLOCK_JOINT_NAME).qpos[:] = [-1.8, 0.0, 0.041, 1.0, 0.0, 0.0, 0.0]
     mujoco.mj_forward(model, data)
 
 
