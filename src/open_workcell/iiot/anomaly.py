@@ -131,9 +131,11 @@ class MotorAnomalyDetector:
         raw_score = float(self._model.decision_function(normed)[0])
         if not math.isfinite(raw_score):
             raw_score = 0.0
-        # Invert so positive scores indicate stronger anomaly severity for OT/HMI display.
-        anomaly_score = max(0.0, -raw_score)
-        is_anomalous = raw_score < 0.0
+        max_z = float(np.max(np.abs(normed)))
+        # Combine tree isolation score with a 6-sigma bound for small-sample robustness.
+        z_excess = max(0.0, (max_z - 6.0) * 0.05)
+        anomaly_score = max(0.0, -raw_score, z_excess)
+        is_anomalous = raw_score < 0.0 or max_z > 6.0
 
         self._consecutive = self._consecutive + 1 if is_anomalous else 0
         warning = self._consecutive >= self._trigger_count
