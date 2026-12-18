@@ -91,5 +91,28 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def audit(
+    static_only: bool = typer.Option(
+        False, "--static-only", help="Run only static MJCF/MjSpec hygiene checks."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Audit the procedural MuJoCo workcell asset for static hygiene and live physics stability."""
+    from open_workcell.audit import run_physics_audit, run_static_audit
+
+    report = run_static_audit() if static_only else run_physics_audit()
+    if json_output:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        status = "PASS" if report.passed else "FAIL"
+        typer.echo(f"open-workcell audit: {status}")
+        for chk in report.checks:
+            mark = "PASS" if chk.passed else "FAIL"
+            typer.echo(f"  [{mark}] {chk.name}: {chk.detail}")
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()
