@@ -117,5 +117,69 @@ def audit(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def sim(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for SCADA & OT servers."),
+    http_port: int = typer.Option(8000, "--http-port", help="SCADA HTTP/WebSocket HMI port."),
+    modbus_port: int = typer.Option(5020, "--modbus-port", help="Modbus TCP server port."),
+    opcua_port: int = typer.Option(4840, "--opcua-port", help="OPC-UA server port."),
+    mqtt_host: str = typer.Option("127.0.0.1", "--mqtt-host", help="MQTT broker host."),
+    mqtt_port: int = typer.Option(1883, "--mqtt-port", help="MQTT broker port."),
+    studio_port: int = typer.Option(8080, "--studio-port", help="MuJoCo Studio WebViewer port."),
+    enable_mqtt: bool = typer.Option(False, "--enable-mqtt", help="Connect to live MQTT broker."),
+    no_ot: bool = typer.Option(False, "--no-ot", help="Disable Modbus TCP and OPC-UA servers."),
+    db_path: str = typer.Option(
+        "workcell_edge.db", "--db-path", help="SQLite WAL store-and-forward database path."
+    ),
+) -> None:
+    """Launch the coupled 500 Hz MuJoCo workcell, PLC, OT servers, and ISA-101 SCADA Web HMI."""
+    import uvicorn
+
+    from open_workcell.scada import StackConfig, create_scada_app
+
+    cfg = StackConfig(
+        host=host,
+        modbus_port=modbus_port,
+        opcua_port=opcua_port,
+        mqtt_host=mqtt_host,
+        mqtt_port=mqtt_port,
+        studio_port=studio_port,
+        enable_ot_servers=not no_ot,
+        enable_mqtt=enable_mqtt,
+        db_path=db_path,
+    )
+    scada_app = create_scada_app(config=cfg)
+    uvicorn.run(scada_app, host=host, port=http_port, log_level="info")
+
+
+@app.command()
+def studio(
+    port: int = typer.Option(8080, "--port", help="MuJoCo Studio WebViewer port."),
+    native: bool = typer.Option(False, "--native", help="Launch native desktop viewer."),
+) -> None:
+    """Launch MuJoCo Studio 3D viewport with WorkcellSimPlugin and WorkcellViewerPlugin."""
+    import mujoco
+    import mujoco.studio as mj_studio
+
+    from open_workcell.robotics.spec import WorkcellConfig, build_workcell_spec
+    from open_workcell.studio import WorkcellSimPlugin, WorkcellViewerPlugin
+
+    wcfg = WorkcellConfig()
+    spec = build_workcell_spec(wcfg)
+    sim_plugin = WorkcellSimPlugin(config=wcfg)
+    viewer_plugin = WorkcellViewerPlugin()
+
+    if native:
+        mj_studio.launch_native(spec, sim_plugins=[sim_plugin], viewer_plugins=[viewer_plugin])
+    else:
+        mj_studio.launch_web(
+            spec,
+            port=port,
+            sim_plugins=[sim_plugin],
+            viewer_plugins=[viewer_plugin],
+        )
+    _ = mujoco.__version__
+
+
 if __name__ == "__main__":
     app()

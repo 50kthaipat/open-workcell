@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections.abc import Generator
 
 import mujoco
 import numpy as np
@@ -155,6 +157,12 @@ class PhysicsPlant:
     def step_count(self) -> int:
         with self._lock:
             return self._step_count
+
+    @contextlib.contextmanager
+    def locked_model_data(self) -> Generator[tuple[mujoco.MjModel, mujoco.MjData], None, None]:
+        """Yield (model, data) while holding the physics plant lock for safe rendering/reset."""
+        with self._lock:
+            yield self.model, self.data
 
     def bind_external_model(self, model: mujoco.MjModel, data: mujoco.MjData) -> PlantSensorFrame:
         """Bind to an externally owned (model, data) pair such as MuJoCo Studio's live scene."""
