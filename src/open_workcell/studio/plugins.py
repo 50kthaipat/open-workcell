@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+from mujoco.studio import messages, plugin
+
+from open_workcell.core.bus import WorkcellBus
+from open_workcell.core.models import ActuatorCommandFrame
+from open_workcell.robotics.spec import WorkcellConfig, build_workcell_spec
+from open_workcell.runtime.plant import PhysicsPlant
+from open_workcell.studio.messages import (
+    InjectFaultEvent,
+    SetConveyorSpeedEvent,
+    TriggerEstopEvent,
+    WorkcellTelemetrySnapshot,
+)
+
+
+class WorkcellSimPlugin(plugin.SimPlugin):
+    """Simulation-thread plugin owning the procedural MjSpec and WorkcellBus bridge."""
+
+    def __init__(
+        self,
+        bus: WorkcellBus | None = None,
+        config: WorkcellConfig | None = None,
+    ) -> None:
+        self.cfg = config or WorkcellConfig()
+        self.bus = bus or WorkcellBus()
+        self.plant = PhysicsPlant(bus=self.bus, config=self.cfg)
+        self._speed_mps = 0.35
+        self._estop_active = False
+        self._jam_active = False
+
+    def build_snapshot(self) -> WorkcellTelemetrySnapshot:
+        sens = self.bus.latest_sensors()
+        return WorkcellTelemetrySnapshot(
+            sim_time_s=sens.sim_time_s,
+            belt_speed_mps=sens.belt_speed_mps,
+            motor_current_a=sens.motor_current_a,
+            motor_temp_c=sens.motor_temp_c,
+            motor_vibration_mms=sens.motor_vibration_mms,
+            pe_infeed=sens.pe_infeed,
+            pe_aoi=sens.pe_aoi,
+            pe_reject=sens.pe_reject,
+            pe_pick=sens.pe_pick,
+            torque_enabled=self.plant.safety_gate.torque_enabled,
+        )
+
+    def _current_command(self) -> ActuatorCommandFrame:
+        omega = 0.0 if self._estop_active else self._speed_mps / self.cfg.roller_radius
+        return ActuatorCommandFrame(
+            torque_enable=not self._estop_active,
+            engage_brakes=self._estop_active,
+            conveyor_omega_rads=omega,
+            arm_target_rad=self.cfg.home_qpos,
+            gripper_target_m=(self.cfg.gripper_open_pos, self.cfg.gripper_open_pos),
+        )
+
+    @messages.handler
+    def on_load_model(self, event: messages.LoadModelEvent) -> bool:
+        if getattr(event, "path", None):
+            return False
+        spec = build_workcell_spec(self.cfg)
+        self.handle.set_model(spec)
+        return True
+
+    @messages.handler
+    def on_set_speed(self, event: SetConveyorSpeedEvent) -> None:
+        self._speed_mps = max(0.0, min(0.80, float(event.speed_mps)))
+        self.bus.publish_actuators(self._current_command())
+
+    @messages.handler
+    def on_inject_fault(self, event: InjectFaultEvent) -> None:
+        self._jam_active = bool(event.jam_active)
+        self.plant.set_physical_jam(self._jam_active)
+
+    @messages.handler
+    def on_trigger_estop(self, event: TriggerEstopEvent) -> None:
+        self._estop_active = bool(event.active)
+        self.bus.publish_actuators(self._current_command())
+
+
+class WorkcellViewerPlugin(plugin.ViewerPlugin):
+    """Viewer-thread Dear ImGui plugin displaying live physical telemetry and fault triggers."""
+
+    def __init__(self) -> None:
+        self.latest: WorkcellTelemetrySnapshot | None = None
+
+    @messages.handler
+    def on_telemetry(self, snapshot: WorkcellTelemetrySnapshot) -> None:
+        self.latest = snapshot
