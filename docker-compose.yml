@@ -1,0 +1,84 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/#", "-C", "1", "-i", "healthcheck", "-W", "3"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  workcell:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:5020:5020"
+      - "127.0.0.1:4840:4840"
+    volumes:
+      - workcell_data:/app/data
+    environment:
+      - MUJOCO_GL=osmesa
+    command:
+      [
+        "sim",
+        "--host",
+        "0.0.0.0",
+        "--http-port",
+        "8000",
+        "--modbus-port",
+        "5020",
+        "--opcua-port",
+        "4840",
+        "--enable-mqtt",
+        "--mqtt-host",
+        "mosquitto",
+        "--mqtt-port",
+        "1883",
+        "--db-path",
+        "/app/data/workcell_edge.db",
+      ]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  nodered:
+    image: nodered/node-red:4.0.5
+    profiles: ["flows"]
+    ports:
+      - "127.0.0.1:1880:1880"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1880').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  mosquitto_data:
+  workcell_data:

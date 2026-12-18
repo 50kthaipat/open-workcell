@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>open-workcell v2 — ISA-101 SCADA &amp; MuJoCo OT Console</title>
+  <link rel="stylesheet" href="/static/hmi.css" />
+</head>
+<body>
+  <header class="safety-strip">
+    <div class="strip-group">
+      <div id="state-pill" class="state-pill state-idle" aria-live="polite">
+        <span id="state-glyph" class="glyph">●</span>
+        <span id="state-label">INIT</span>
+      </div>
+      <div id="alarm-banner" class="alarm-banner alarm-clear" aria-live="assertive">
+        <span id="alarm-text" class="alarm-text">SYSTEM NOMINAL — NO ACTIVE ALARMS</span>
+        <button id="btn-ack" class="btn-ack hidden" type="button">ACK</button>
+      </div>
+    </div>
+
+    <div class="strip-group strip-controls">
+      <div id="heartbeat-badge" class="heartbeat-badge">CONNECTING</div>
+      <fieldset class="mode-buttons" aria-label="Line mode controls">
+        <button id="btn-start" class="btn-op" type="button">START</button>
+        <button id="btn-pause" class="btn-op" type="button">PAUSE</button>
+        <button id="btn-stop" class="btn-op" type="button">STOP</button>
+        <button id="btn-manual" class="btn-op" type="button">MANUAL</button>
+      </fieldset>
+      <button id="btn-reset-hold" class="btn-hold-reset" type="button" title="Press and hold 1.2s to unlatch safety &amp; reset">
+        <span id="reset-progress" class="hold-fill"></span>
+        <span class="hold-label">HOLD RESET (1.2s)</span>
+      </button>
+      <button id="btn-home" class="btn-op" type="button">HOME</button>
+      <button id="btn-estop" class="btn-estop" type="button" title="Emergency Stop (Shift+Esc)">
+        ■ E-STOP
+      </button>
+    </div>
+  </header>
+
+  <main class="console-grid">
+    <section class="primary-canvas" aria-label="3D Physics Workcell Viewport">
+      <div class="viewport-header">
+        <div class="viewport-title">
+          <span class="tag-mono">OPEN-WORKCELL V2</span>
+          <span>500 Hz MuJoCo Physical Plant</span>
+        </div>
+        <div class="viewport-meta">
+          <span id="sim-clock" class="mono">T=0.000s</span>
+          <a id="studio-link" class="btn-link" href="http://localhost:8080" target="_blank" rel="noopener noreferrer">
+            OPEN STUDIO 3D
+          </a>
+        </div>
+      </div>
+
+      <div class="viewport-stage">
+        <img id="img-overview" class="overview-feed" src="/api/v1/camera/overview.png" alt="Live 3D MuJoCo Workcell View" />
+        <aside class="aoi-pip" aria-label="Overhead AOI Inspection PiP">
+          <div class="pip-header">
+            <span>AOI OVERHEAD</span>
+            <span id="aoi-verdict-badge" class="verdict-badge">STANDBY</span>
+          </div>
+          <img id="img-aoi" class="aoi-feed" src="/api/v1/camera/aoi.png" alt="Overhead AOI Camera" />
+          <div class="pip-footer mono">
+            <span id="aoi-coords">XY: --</span>
+            <span id="aoi-yaw">YAW: --</span>
+          </div>
+        </aside>
+      </div>
+
+      <div class="sensor-strip mono" aria-label="Conveyor photoeyes and safety interlocks">
+        <div class="sensor-cell"><span id="led-pe-infeed" class="led"></span>PE_INFEED</div>
+        <div class="sensor-cell"><span id="led-pe-aoi" class="led"></span>PE_AOI</div>
+        <div class="sensor-cell"><span id="led-pe-reject" class="led"></span>PE_REJECT</div>
+        <div class="sensor-cell"><span id="led-pe-pick" class="led"></span>PE_PICK</div>
+        <div class="sensor-cell"><span id="led-guard" class="led"></span>GUARD_OK</div>
+        <div class="sensor-cell"><span id="led-sto" class="led"></span>STO_TORQUE</div>
+        <div class="sensor-speed">BELT <strong id="val-belt-speed">0.0</strong> mm/s</div>
+      </div>
+    </section>
+
+    <aside class="right-rail" aria-label="Process, OT Inspector, and Predictive Maintenance">
+      <nav class="tab-bar" role="tablist">
+        <button id="tab-btn-process" class="tab-btn active" data-tab="process" role="tab" aria-selected="true" aria-controls="tab-process" type="button">
+          1 · Process &amp; OEE
+        </button>
+        <button id="tab-btn-ot" class="tab-btn" data-tab="ot" role="tab" aria-selected="false" aria-controls="tab-ot" type="button">
+          2 · PLC &amp; OT
+        </button>
+        <button id="tab-btn-pdm" class="tab-btn" data-tab="pdm" role="tab" aria-selected="false" aria-controls="tab-pdm" type="button">
+          3 · PdM &amp; Faults
+        </button>
+      </nav>
+
+      <div id="tab-process" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-process">
+        <div class="card">
+          <div class="card-title">OVERALL EQUIPMENT EFFECTIVENESS (OEE)</div>
+          <div class="oee-hero">
+            <div id="val-oee" class="oee-big mono">0.0%</div>
+            <div class="oee-bars">
+              <div class="bar-row"><span>Availability</span><div class="bar-track"><div id="bar-avail" class="bar-fill"></div></div><span id="val-avail" class="mono">100%</span></div>
+              <div class="bar-row"><span>Performance</span><div class="bar-track"><div id="bar-perf" class="bar-fill"></div></div><span id="val-perf" class="mono">0%</span></div>
+              <div class="bar-row"><span>Quality</span><div class="bar-track"><div id="bar-qual" class="bar-fill"></div></div><span id="val-qual" class="mono">100%</span></div>
+            </div>
+          </div>
+          <div class="kpi-grid mono">
+            <div class="kpi-box"><span class="kpi-label">GOOD PARTS</span><strong id="val-good">0</strong></div>
+            <div class="kpi-box"><span class="kpi-label">REJECTED</span><strong id="val-rej">0</strong></div>
+            <div class="kpi-box"><span class="kpi-label">SCRAP (THB)</span><strong id="val-scrap-thb">0.00</strong></div>
+            <div class="kpi-box"><span class="kpi-label">DOWNTIME (THB)</span><strong id="val-down-thb">0.00</strong></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">SUBSYSTEM HEARTBEAT</div>
+          <table class="data-table mono">
+            <thead>
+              <tr><th scope="col">Subsystem</th><th scope="col">Endpoint</th><th scope="col">Status</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>MuJoCo Plant</td><td>500 Hz dt=2ms</td><td id="hb-plant">ONLINE</td></tr>
+              <tr><td>PLC Scan</td><td>50 Hz IEC</td><td id="hb-plc">IDLE</td></tr>
+              <tr><td>Modbus TCP</td><td id="hb-modbus-ep">:5020</td><td id="hb-modbus">OFFLINE</td></tr>
+              <tr><td>OPC-UA</td><td id="hb-opcua-ep">:4840</td><td id="hb-opcua">OFFLINE</td></tr>
+              <tr><td>MQTT WAL Edge</td><td id="hb-mqtt-buf">0 buffered</td><td id="hb-mqtt">BUFFERED</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="tab-ot" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-ot">
+        <div class="card">
+          <div class="card-title">CONVEYOR SETPOINT &amp; LIVE OT REGISTER MAP</div>
+          <div class="control-row">
+            <label for="slider-speed">Belt Setpoint (<span id="val-sp-mmps" class="mono">400</span> mm/s)</label>
+            <input id="slider-speed" type="range" min="100" max="600" step="20" value="400" />
+            <button id="btn-apply-speed" class="btn-op" type="button">WRITE HR1</button>
+          </div>
+          <table class="data-table mono">
+            <thead><tr><th scope="col">Tag / Register</th><th scope="col">Protocol</th><th scope="col">Value</th></tr></thead>
+            <tbody>
+              <tr><td>IR2 · Belt Speed</td><td>Modbus / UA</td><td id="tag-speed">0.0 mm/s</td></tr>
+              <tr><td>IR3 · Shaft Torque</td><td>Modbus / UA</td><td id="tag-torque">0.000 Nm</td></tr>
+              <tr><td>IR4 · Motor Current</td><td>Modbus / UA</td><td id="tag-current">0.000 A</td></tr>
+              <tr><td>IR5 · Motor Temp</td><td>Modbus / UA</td><td id="tag-temp">26.0 °C</td></tr>
+              <tr><td>IR6 · Vib RMS (ISO)</td><td>Modbus / UA</td><td id="tag-vib">0.00 mm/s</td></tr>
+              <tr><td>IR7 · Pusher Slide</td><td>Modbus / UA</td><td id="tag-pusher">0.0 mm</td></tr>
+              <tr><td>SQLite WAL Outbox</td><td>MQTT S&amp;F</td><td id="tag-wal">0 rows</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-title">MANUAL JOG — DEAD-MAN HOLD (150ms WATCHDOG)</div>
+          <p class="hint">Enter <strong>MANUAL</strong> mode first. Motion stops immediately on release.</p>
+          <div class="jog-grid">
+            <button id="btn-jog-belt" class="btn-jog" type="button" disabled>HOLD: JOG BELT (200 mm/s)</button>
+            <button id="btn-jog-pusher" class="btn-jog" type="button" disabled>HOLD: EXTEND PUSHER</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-pdm" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-pdm">
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">PREDICTIVE MAINTENANCE (ISOLATION FOREST)</span>
+            <span id="pdm-badge" class="pdm-badge mono">WARMING UP</span>
+          </div>
+          <div class="chart-stack">
+            <div class="chart-block">
+              <div class="chart-label mono"><span>Motor Current (A) · Jam ≥ 6.0A</span><strong id="ch-current">0.00 A</strong></div>
+              <canvas id="canvas-current" width="460" height="72"></canvas>
+            </div>
+            <div class="chart-block">
+              <div class="chart-label mono"><span>ISO 10816 Vibration (mm/s)</span><strong id="ch-vib">0.00 mm/s</strong></div>
+              <canvas id="canvas-vib" width="460" height="72"></canvas>
+            </div>
+            <div class="chart-block">
+              <div class="chart-label mono"><span>Motor Temp (°C) · Trip ≥ 85°C</span><strong id="ch-temp">26.0 °C</strong></div>
+              <canvas id="canvas-temp" width="460" height="72"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <div class="fault-bench">
+          <div class="bench-title">SIMULATION FAULT INJECTION BENCH (PHYSICAL PLANT)</div>
+          <div class="bench-grid">
+            <button class="btn-fault" data-fault="jam" type="button">Engage Physical Jam Shoe</button>
+            <button class="btn-fault" data-fault="clear_jam" type="button">Release Jam Shoe</button>
+            <button class="btn-fault" data-fault="thermal_spike" type="button">Spike Thermal Load (4×)</button>
+            <button class="btn-fault" data-fault="spawn_defect" type="button">Place Scratch Defect @ AOI</button>
+            <button class="btn-fault" data-fault="mqtt_cut" type="button">Cut MQTT Link (WAL Test)</button>
+            <button class="btn-fault btn-fault-clear" data-fault="clear_all" type="button">Clear All Injected Faults</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/static/hmi.js"></script>
+</body>
+</html>
