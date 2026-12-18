@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from open_workcell.core.models import LineState, OeeSnapshot
@@ -10,6 +11,17 @@ class OeeConfig:
     ideal_cycle_time_s: float = 4.0
     scrap_cost_per_part_thb: float = 185.0
     downtime_cost_per_min_thb: float = 420.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.ideal_cycle_time_s) or self.ideal_cycle_time_s <= 0.0:
+            raise ValueError("ideal_cycle_time_s must be finite and > 0")
+        if not math.isfinite(self.scrap_cost_per_part_thb) or self.scrap_cost_per_part_thb < 0.0:
+            raise ValueError("scrap_cost_per_part_thb must be finite and >= 0")
+        if (
+            not math.isfinite(self.downtime_cost_per_min_thb)
+            or self.downtime_cost_per_min_thb < 0.0
+        ):
+            raise ValueError("downtime_cost_per_min_thb must be finite and >= 0")
 
 
 class OeeCalculator:
@@ -41,7 +53,8 @@ class OeeCalculator:
         good_parts: int,
         rejected_parts: int,
     ) -> OeeSnapshot:
-        step = max(0.0, float(dt_s))
+        raw_dt = float(dt_s)
+        step = max(0.0, raw_dt) if math.isfinite(raw_dt) else 0.0
         if state == LineState.AUTO_RUN:
             self._planned_s += step
             self._running_s += step

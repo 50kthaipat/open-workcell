@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
+from types import TracebackType
 
 import cv2
 import mujoco
@@ -33,6 +34,16 @@ class AoiConfig:
     freeze_frame_limit: int = 5
     roi_half_x_m: float = 0.058
     roi_half_y_m: float = 0.16
+    min_pass_yellow_ratio: float = 0.50
+
+
+@dataclass(frozen=True, slots=True)
+class PinholeCamera:
+    pos: NDArray[np.float64]
+    xmat: NDArray[np.float64]
+    f_px: float
+    width: int
+    height: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +59,7 @@ class AoiDetection:
 
 
 class CameraFreezeWatchdog:
-    """Detects stuck/frozen camera streams by hashing consecutive frames."""
+    """Detects stuck camera streams by hashing consecutive frames while motion is expected."""
 
     def __init__(self, limit: int = 5) -> None:
         self._limit = max(2, int(limit))
@@ -68,6 +79,8 @@ class CameraFreezeWatchdog:
         if not active:
             self.reset()
             return False
+        if rgb.size == 0 or rgb.ndim < 2:
+            return True
         small = cv2.resize(rgb, (64, 48), interpolation=cv2.INTER_AREA)
         digest = hashlib.blake2b(small.tobytes(), digest_size=16).digest()
         if digest == self._last_digest:
@@ -106,33 +119,29 @@ def apply_workpiece_defect_appearance(
     mujoco.mj_forward(model, data)
 
 
-def _camera_intrinsics(
+def build_pinhole_camera(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     camera_name: str,
     width: int,
     height: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+) -> PinholeCamera:
     cam_pos = np.asarray(data.cam(camera_name).xpos, dtype=np.float64).reshape(3)
     cam_xmat = np.asarray(data.cam(camera_name).xmat, dtype=np.float64).reshape(3, 3)
     fovy_deg = float(model.cam(camera_name).fovy[0])
     f_px = (0.5 * height) / math.tan(math.radians(fovy_deg) * 0.5)
-    return cam_pos, cam_xmat, f_px
+    return PinholeCamera(pos=cam_pos, xmat=cam_xmat, f_px=f_px, width=width, height=height)
 
 
 def project_world_to_pixel(
     world_pt: NDArray[np.float64],
-    cam_pos: NDArray[np.float64],
-    cam_xmat: NDArray[np.float64],
-    f_px: float,
-    width: int,
-    height: int,
+    cam: PinholeCamera,
 ) -> tuple[float, float]:
     """Project a 3D world point onto image pixel coordinates (u, v)."""
-    p_cam = cam_xmat.T @ (world_pt - cam_pos)
+    p_cam = cam.xmat.T @ (world_pt - cam.pos)
     z_fwd = max(1e-6, -float(p_cam[2]))
-    u = (width - 1) * 0.5 + (float(p_cam[0]) / z_fwd) * f_px
-    v = (height - 1) * 0.5 - (float(p_cam[1]) / z_fwd) * f_px
+    u = (cam.width - 1) * 0.5 + (float(p_cam[0]) / z_fwd) * cam.f_px
+    v = (cam.height - 1) * 0.5 - (float(p_cam[1]) / z_fwd) * cam.f_px
     return u, v
 
 
@@ -140,21 +149,17 @@ def unproject_pixel_to_plane_z(
     u: float,
     v: float,
     plane_z: float,
-    cam_pos: NDArray[np.float64],
-    cam_xmat: NDArray[np.float64],
-    f_px: float,
-    width: int,
-    height: int,
+    cam: PinholeCamera,
 ) -> tuple[float, float]:
     """Intersect camera pinhole ray at pixel (u, v) with horizontal plane Z = plane_z."""
-    rx = (u - (width - 1) * 0.5) / f_px
-    ry = ((height - 1) * 0.5 - v) / f_px
-    ray_world = cam_xmat @ np.array([rx, ry, -1.0], dtype=np.float64)
+    rx = (u - (cam.width - 1) * 0.5) / cam.f_px
+    ry = ((cam.height - 1) * 0.5 - v) / cam.f_px
+    ray_world = cam.xmat @ np.array([rx, ry, -1.0], dtype=np.float64)
     dz = float(ray_world[2])
     if abs(dz) < 1e-6:
-        return float(cam_pos[0]), float(cam_pos[1])
-    t = (plane_z - float(cam_pos[2])) / dz
-    hit = cam_pos + t * ray_world
+        return float(cam.pos[0]), float(cam.pos[1])
+    t = (plane_z - float(cam.pos[2])) / dz
+    hit = cam.pos + t * ray_world
     return float(hit[0]), float(hit[1])
 
 
@@ -176,12 +181,23 @@ class WorkcellAoiInspector:
         self._cfg = aoi_cfg or AoiConfig()
         self._watchdog = CameraFreezeWatchdog(limit=self._cfg.freeze_frame_limit)
         self._renderer: mujoco.Renderer | None = None
-        self._renderer_model_id: int | None = None
+        self._renderer_model: mujoco.MjModel | None = None
         self._scene_opt = mujoco.MjvOption()
         self._scene_opt.geomgroup[3] = 0
         self._scene_opt.geomgroup[4] = 0
         self._scene_opt.sitegroup[:] = 0
         self._scene_opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = 0
+
+    def __enter__(self) -> WorkcellAoiInspector:
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     @property
     def watchdog(self) -> CameraFreezeWatchdog:
@@ -191,13 +207,17 @@ class WorkcellAoiInspector:
         if self._renderer is not None:
             self._renderer.close()
             self._renderer = None
-            self._renderer_model_id = None
+            self._renderer_model = None
 
     def _ensure_renderer(self, model: mujoco.MjModel) -> mujoco.Renderer:
-        if self._renderer is None or self._renderer_model_id != id(model):
+        if self._renderer is None or self._renderer_model is not model:
             self.close()
-            self._renderer = mujoco.Renderer(model, height=self._cfg.height, width=self._cfg.width)
-            self._renderer_model_id = id(model)
+            off_w = int(model.vis.global_.offwidth)
+            off_h = int(model.vis.global_.offheight)
+            width = min(self._cfg.width, off_w) if off_w > 0 else self._cfg.width
+            height = min(self._cfg.height, off_h) if off_h > 0 else self._cfg.height
+            self._renderer = mujoco.Renderer(model, height=height, width=width)
+            self._renderer_model = model
         return self._renderer
 
     def render_overhead_rgb(
@@ -212,14 +232,7 @@ class WorkcellAoiInspector:
         renderer.update_scene(data, camera=cam, scene_option=self._scene_opt)
         return np.asarray(renderer.render(), dtype=np.uint8)
 
-    def _belt_roi_mask(
-        self,
-        cam_pos: NDArray[np.float64],
-        cam_xmat: NDArray[np.float64],
-        f_px: float,
-        width: int,
-        height: int,
-    ) -> NDArray[np.uint8]:
+    def _belt_roi_mask(self, cam: PinholeCamera) -> NDArray[np.uint8]:
         z_top = self._wcfg.conveyor_top_z + 2.0 * self._wcfg.workpiece_half_size[2]
         cx = self._wcfg.conveyor_x
         cy = self._wcfg.conveyor_aoi_y
@@ -231,11 +244,10 @@ class WorkcellAoiInspector:
             np.array([cx + hx, cy + hy, z_top], dtype=np.float64),
             np.array([cx - hx, cy + hy, z_top], dtype=np.float64),
         ]
-        pts = np.array(
-            [project_world_to_pixel(pt, cam_pos, cam_xmat, f_px, width, height) for pt in corners],
-            dtype=np.int32,
-        )
-        mask = np.zeros((height, width), dtype=np.uint8)
+        pts = np.rint(
+            np.array([project_world_to_pixel(pt, cam) for pt in corners], dtype=np.float64)
+        ).astype(np.int32)
+        mask = np.zeros((cam.height, cam.width), dtype=np.uint8)
         cv2.fillConvexPoly(mask, pts, 255)
         return mask
 
@@ -268,9 +280,15 @@ class WorkcellAoiInspector:
         model: mujoco.MjModel,
         data: mujoco.MjData,
         *,
-        belt_moving: bool = False,
+        expect_motion: bool = False,
     ) -> AoiDetection:
-        if self._watchdog.observe(rgb, active=belt_moving):
+        """Inspect an overhead RGB frame.
+
+        Pass ``expect_motion=True`` only when observable scene motion is expected (e.g., belt
+        running with a workpiece in FOV or photoeye triggered) so untextured rollers on an empty
+        belt do not false-trigger the camera-freeze watchdog.
+        """
+        if self._watchdog.observe(rgb, active=expect_motion):
             return AoiDetection(
                 found=False,
                 verdict=InspectionVerdict.PENDING,
@@ -279,10 +297,8 @@ class WorkcellAoiInspector:
             )
 
         height, width = rgb.shape[:2]
-        cam_pos, cam_xmat, f_px = _camera_intrinsics(
-            model, data, self._cfg.camera_name, width, height
-        )
-        roi_mask = self._belt_roi_mask(cam_pos, cam_xmat, f_px, width, height)
+        cam = build_pinhole_camera(model, data, self._cfg.camera_name, width, height)
+        roi_mask = self._belt_roi_mask(cam)
         hsv = np.asarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), dtype=np.uint8)
         combined, yellow, red, blue_unlabeled = self._segment_workpiece_masks(hsv, roi_mask)
 
@@ -297,10 +313,9 @@ class WorkcellAoiInspector:
         yaw_deg = _normalize_box_yaw_deg(float(raw_angle))
         x_b, y_b, w_b, h_b = cv2.boundingRect(contour)
 
+        # Unproject lit top-face centroid onto workpiece top plane Z_top.
         z_top = self._wcfg.conveyor_top_z + 2.0 * self._wcfg.workpiece_half_size[2]
-        wx, wy = unproject_pixel_to_plane_z(
-            float(u_c), float(v_c), z_top, cam_pos, cam_xmat, f_px, width, height
-        )
+        wx, wy = unproject_pixel_to_plane_z(float(u_c), float(v_c), z_top, cam)
 
         obj_mask = np.zeros((height, width), dtype=np.uint8)
         cv2.drawContours(obj_mask, [contour], -1, 255, thickness=-1)
@@ -346,6 +361,13 @@ class WorkcellAoiInspector:
                 min(0.99, 0.70 + 0.30 * blue_ratio),
                 "missing_yellow_label",
             )
+        if yellow_ratio < self._cfg.min_pass_yellow_ratio:
+            dominant = (
+                InspectionVerdict.REJECT_SCRATCH
+                if red_ratio >= blue_ratio
+                else InspectionVerdict.REJECT_MISSING_LABEL
+            )
+            return (dominant, 0.85, "insufficient_nominal_label_coverage")
         if abs(yaw_deg) > self._cfg.misalign_deg_threshold:
             conf = min(0.99, 0.75 + 0.01 * abs(yaw_deg))
             return (
@@ -364,10 +386,10 @@ class WorkcellAoiInspector:
         model: mujoco.MjModel,
         data: mujoco.MjData,
         *,
-        belt_moving: bool = False,
+        expect_motion: bool = False,
     ) -> tuple[AoiDetection, NDArray[np.uint8]]:
         rgb = self.render_overhead_rgb(model, data)
-        det = self.inspect_frame(rgb, model, data, belt_moving=belt_moving)
+        det = self.inspect_frame(rgb, model, data, expect_motion=expect_motion)
         return det, rgb
 
     def annotate_frame(self, rgb: NDArray[np.uint8], detection: AoiDetection) -> NDArray[np.uint8]:

@@ -29,22 +29,20 @@ class MotorAnomalyResult:
     consecutive_anomalies: int
 
 
-def extract_motor_features(sensors: PlantSensorFrame) -> NDArray[np.float64]:
+def extract_motor_features(sensors: PlantSensorFrame) -> NDArray[np.float64] | None:
     """Build the 4D PdM feature vector from live MuJoCo motor/accelerometer telemetry."""
-    speed_denom = max(0.05, abs(float(sensors.belt_speed_mps)))
-    torque_per_speed = abs(float(sensors.motor_torque_nm)) / speed_denom
-    vec = np.array(
-        [
-            float(sensors.motor_temp_c),
-            float(sensors.motor_vibration_mms),
-            float(sensors.motor_current_a),
-            float(torque_per_speed),
-        ],
-        dtype=np.float64,
+    raw = (
+        float(sensors.motor_temp_c),
+        float(sensors.motor_vibration_mms),
+        float(sensors.motor_current_a),
+        float(sensors.motor_torque_nm),
+        float(sensors.belt_speed_mps),
     )
-    if not np.all(np.isfinite(vec)):
-        return np.zeros(4, dtype=np.float64)
-    return vec
+    if not all(math.isfinite(v) for v in raw):
+        return None
+    speed_denom = max(0.05, abs(raw[4]))
+    torque_per_speed = abs(raw[3]) / speed_denom
+    return np.array([raw[0], raw[1], raw[2], torque_per_speed], dtype=np.float64)
 
 
 class MotorAnomalyDetector:
@@ -52,6 +50,8 @@ class MotorAnomalyDetector:
 
     def __init__(self, config: MotorAnomalyConfig | None = None) -> None:
         self._cfg = config or MotorAnomalyConfig()
+        self._min_samples = max(5, int(self._cfg.min_baseline_samples))
+        self._trigger_count = max(1, int(self._cfg.consecutive_trigger))
         self._baseline: list[NDArray[np.float64]] = []
         self._model: IsolationForest | None = None
         self._mean: NDArray[np.float64] = np.zeros(4, dtype=np.float64)
@@ -67,13 +67,24 @@ class MotorAnomalyDetector:
         self._model = None
         self._consecutive = 0
 
+    def reset_hysteresis(self) -> MotorAnomalyResult:
+        """Clear consecutive anomaly counter when the conveyor is intentionally stopped."""
+        self._consecutive = 0
+        return MotorAnomalyResult(
+            ready=self._model is not None,
+            score=0.0,
+            is_anomalous_window=False,
+            predictive_warning=False,
+            consecutive_anomalies=0,
+        )
+
     def fit_baseline(self, frames: list[PlantSensorFrame]) -> None:
-        if len(frames) < self._cfg.min_baseline_samples:
+        valid = [feat for f in frames if (feat := extract_motor_features(f)) is not None]
+        if len(valid) < self._min_samples:
             raise ValueError(
-                f"Need at least {self._cfg.min_baseline_samples} baseline frames, got {len(frames)}"
+                f"Need at least {self._min_samples} finite baseline frames, got {len(valid)}"
             )
-        matrix = np.vstack([extract_motor_features(f) for f in frames])
-        self._fit_matrix(matrix)
+        self._fit_matrix(np.vstack(valid))
 
     def _fit_matrix(self, matrix: NDArray[np.float64]) -> None:
         self._mean = np.mean(matrix, axis=0)
@@ -87,16 +98,26 @@ class MotorAnomalyDetector:
         )
         model.fit(normed)
         self._model = model
+        self._baseline.clear()
         self._consecutive = 0
 
     def observe(
         self, sensors: PlantSensorFrame, *, collect_baseline: bool = True
     ) -> MotorAnomalyResult:
         feat = extract_motor_features(sensors)
+        if feat is None:
+            return MotorAnomalyResult(
+                ready=self._model is not None,
+                score=0.0,
+                is_anomalous_window=False,
+                predictive_warning=False,
+                consecutive_anomalies=self._consecutive,
+            )
+
         if self._model is None:
             if collect_baseline:
                 self._baseline.append(feat)
-                if len(self._baseline) >= self._cfg.min_baseline_samples:
+                if len(self._baseline) >= self._min_samples:
                     self._fit_matrix(np.vstack(self._baseline))
             return MotorAnomalyResult(
                 ready=self._model is not None,
@@ -115,7 +136,7 @@ class MotorAnomalyDetector:
         is_anomalous = raw_score < 0.0
 
         self._consecutive = self._consecutive + 1 if is_anomalous else 0
-        warning = self._consecutive >= self._cfg.consecutive_trigger
+        warning = self._consecutive >= self._trigger_count
         return MotorAnomalyResult(
             ready=True,
             score=round(anomaly_score, 4),
