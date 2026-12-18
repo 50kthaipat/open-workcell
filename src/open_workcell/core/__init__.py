@@ -1,10 +1,15 @@
+from open_workcell.core.bus import WorkcellBus
 from open_workcell.core.models import (
+    ActuatorCommandFrame,
+    ControlCommand,
     FaultCode,
     InspectionVerdict,
     LineState,
-    LineTelemetry,
     OeeSnapshot,
+    PlantSensorFrame,
+    SafetyInterlockStatus,
     StationCommand,
+    WorkcellSnapshot,
     Workpiece,
 )
 from open_workcell.core.state_machine import (
@@ -14,14 +19,19 @@ from open_workcell.core.state_machine import (
 )
 
 __all__ = [
+    "ActuatorCommandFrame",
+    "ControlCommand",
     "FaultCode",
     "InspectionVerdict",
     "InvalidTransitionError",
     "LineState",
-    "LineTelemetry",
     "OeeSnapshot",
+    "PlantSensorFrame",
+    "SafetyInterlockStatus",
     "StateTransitionResult",
     "StationCommand",
+    "WorkcellBus",
+    "WorkcellSnapshot",
     "WorkcellStateMachine",
     "Workpiece",
 ]

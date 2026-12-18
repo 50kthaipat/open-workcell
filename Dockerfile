@@ -5,7 +5,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
-    libosmesa6-dev \
+    libosmesa6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home appuser
 
@@ -16,10 +16,12 @@ ENV PYTHONPATH=/app/src
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.txt
 
-COPY --chown=appuser:appuser src ./src
+COPY src ./src
 
 USER appuser
 
-EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["python", "-m", "open_workcell.cli.main", "doctor", "--json"]
 
-CMD ["uvicorn", "open_workcell.ui.app:app", "--host", "0.0.0.0", "--port", "8000"]
+ENTRYPOINT ["python", "-m", "open_workcell.cli.main"]
+CMD ["doctor", "--json"]
