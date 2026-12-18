@@ -104,8 +104,8 @@ def test_motor_anomaly_detector_triggers_on_real_mujoco_jam_and_ignores_nan() ->
     )
     assert nan_res.predictive_warning is False
 
-    # Nominal ticks must not trigger predictive warning.
-    for _ in range(10):
+    # Nominal ticks must not trigger false PdM warnings as motor warms (200 ticks = 4s).
+    for _ in range(200):
         snap = plc.scan_once(step_plant=True)
         res = detector.observe(snap.sensors, collect_baseline=False)
         assert res.predictive_warning is False

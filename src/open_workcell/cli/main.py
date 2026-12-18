@@ -179,5 +179,42 @@ def studio(
         )
 
 
+@app.command()
+def gauntlet(
+    tiers: str = typer.Option(
+        "T0,T1,T2,T3,T4", "--tiers", help="Comma-separated gauntlet tiers (T0..T4)."
+    ),
+    episodes: int = typer.Option(1, "--episodes", min=1, help="Episodes per tier."),
+    mcap_dir: str | None = typer.Option(
+        None, "--mcap-dir", help="Optional directory to persist .mcap episode recordings."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Execute the coupled v2 T0-T4 physics, vision, PdM, and safety verification gauntlet."""
+    from open_workcell.gauntlet.runner import ALL_TIERS, run_gauntlet
+
+    tier_list = tuple(t.strip().upper() for t in tiers.split(",") if t.strip())
+    if not tier_list or any(t not in ALL_TIERS for t in tier_list):
+        typer.echo(
+            f"Invalid --tiers value '{tiers}'. Valid tiers: {', '.join(ALL_TIERS)}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    report = run_gauntlet(tiers=tier_list, episodes_per_tier=episodes, mcap_dir=mcap_dir)
+    if json_output:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        overall = "PASS" if report.passed else "FAIL"
+        typer.echo(f"open-workcell gauntlet ({report.suite_key}): {overall}")
+        for tier_rep in report.tiers:
+            mark = "PASS" if tier_rep.passed else "FAIL"
+            typer.echo(f"  [{mark}] {tier_rep.tier} ({tier_rep.pass_rate * 100:.0f}%)")
+            for ep in tier_rep.episodes:
+                ep_mark = "OK" if ep.passed else "FAIL"
+                typer.echo(f"    - ep{ep.episode_idx} [{ep_mark}] {ep.detail}")
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()
