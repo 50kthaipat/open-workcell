@@ -14,6 +14,7 @@ from open_workcell.gauntlet.runner import (
     GauntletReport,
     SafetyLimits,
     TierReport,
+    check_frame_safety,
     run_gauntlet,
 )
 
@@ -24,6 +25,7 @@ __all__ = [
     "PairedComparisonResult",
     "SafetyLimits",
     "TierReport",
+    "check_frame_safety",
     "compare_paired_runs",
     "derive_episode_seed",
     "fork_plant_from_mcap",

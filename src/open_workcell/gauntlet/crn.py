@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -39,6 +40,8 @@ def compare_paired_runs(
         raise ValueError("Baseline and candidate outcome lists must have identical length")
     if not baseline_outcomes:
         raise ValueError("Outcome lists must be non-empty")
+    if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be finite and in (0, 1), got {alpha}")
 
     n = len(baseline_outcomes)
     n01 = sum(

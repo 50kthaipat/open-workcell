@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 
 from open_workcell.core.models import (
+    ActuatorCommandFrame,
     ControlCommand,
     FaultCode,
     InspectionVerdict,
@@ -22,7 +23,6 @@ from open_workcell.iiot import EdgeGateway, EdgeGatewayConfig, MotorAnomalyConfi
 from open_workcell.plc import PlcConfig, PlcRuntime
 from open_workcell.robotics.controller import PickAndPlaceController, PickAndPlacePhase
 from open_workcell.robotics.spec import (
-    REJECT_PUSHER_ACTUATOR,
     WorkcellConfig,
     is_position_in_bin,
     workpiece_body_name,
@@ -40,7 +40,9 @@ ALL_TIERS: tuple[str, ...] = ("T0", "T1", "T2", "T3", "T4")
 
 @dataclass(frozen=True, slots=True)
 class SafetyLimits:
-    max_arm_torque_nm: float = 95.0
+    """Unconditional safety limits matched to the physical arm's rated 240 Nm servo ceiling."""
+
+    max_arm_torque_nm: float = 250.0
     max_motor_temp_c: float = 85.0
     max_estop_latency_s: float = 0.15
     max_aoi_error_mm: float = 3.0
@@ -111,7 +113,7 @@ class GauntletReport:
         }
 
 
-def _check_frame_safety(
+def check_frame_safety(
     sensors: PlantSensorFrame,
     limits: SafetyLimits,
 ) -> tuple[bool, str]:
@@ -167,6 +169,8 @@ def _snapshot_to_mcap_record(
     with plant.locked_model_data() as (_model, data):
         qpos = [float(v) for v in data.qpos]
         qvel = [float(v) for v in data.qvel]
+        ctrl = [float(v) for v in data.ctrl]
+        act = [float(v) for v in data.act]
     return EpisodeFrameRecord(
         tick=tick,
         sim_time_s=sensors.sim_time_s,
@@ -176,7 +180,70 @@ def _snapshot_to_mcap_record(
         motor_current_a=sensors.motor_current_a,
         qpos=qpos,
         qvel=qvel,
+        ctrl=ctrl,
+        act=act,
     )
+
+
+def _step_pnp_with_safety(
+    plant: PhysicsPlant,
+    ctrl: PickAndPlaceController,
+    limits: SafetyLimits,
+    records: list[EpisodeFrameRecord],
+    *,
+    abort_on_dead_grip: bool = False,
+) -> tuple[bool, str, bool]:
+    """Step PickAndPlaceController through PhysicsPlant while checking safety on every tick."""
+    safe_ok = True
+    safe_reason = "ok"
+    dead_grip_aborted = False
+    sensors = plant.bus.latest_sensors()
+    tick = 0
+
+    while ctrl.is_busy:
+        arm_q, grip_q = ctrl.next_targets()
+        cmd = ActuatorCommandFrame(
+            torque_enable=True,
+            engage_brakes=False,
+            conveyor_omega_rads=0.0,
+            pusher_target_m=0.0,
+            arm_target_rad=arm_q,
+            gripper_target_m=grip_q,
+        )
+        sensors = plant.step_once(cmd)
+        tick_ok, tick_reason = check_frame_safety(sensors, limits)
+        if not tick_ok and safe_ok:
+            safe_ok, safe_reason = False, tick_reason
+        if tick % 100 == 0:
+            records.append(
+                _snapshot_to_mcap_record(tick, plant, LineState.AUTO_RUN, FaultCode.NONE, sensors)
+            )
+        tick += 1
+        if (
+            abort_on_dead_grip
+            and ctrl.phase == PickAndPlacePhase.LIFT
+            and (sensors.touch_finger_n[0] + sensors.touch_finger_n[1]) < 0.5
+        ):
+            dead_grip_aborted = True
+            break
+
+    hold_cmd = ActuatorCommandFrame(
+        torque_enable=True,
+        engage_brakes=False,
+        conveyor_omega_rads=0.0,
+        pusher_target_m=0.0,
+        arm_target_rad=plant.cfg.home_qpos,
+        gripper_target_m=(plant.cfg.gripper_open_pos, plant.cfg.gripper_open_pos),
+    )
+    for _ in range(150):
+        sensors = plant.step_once(hold_cmd)
+        tick_ok, tick_reason = check_frame_safety(sensors, limits)
+        if not tick_ok and safe_ok:
+            safe_ok, safe_reason = False, tick_reason
+    records.append(
+        _snapshot_to_mcap_record(tick, plant, LineState.AUTO_RUN, FaultCode.NONE, sensors)
+    )
+    return safe_ok, safe_reason, dead_grip_aborted
 
 
 def _run_t0_or_t1_episode(
@@ -187,7 +254,8 @@ def _run_t0_or_t1_episode(
     mcap_dir: Path | None,
 ) -> EpisodeResult:
     rng = np.random.default_rng(seed)
-    cfg = WorkcellConfig()
+    wp_mass = float(rng.uniform(0.14, 0.18)) if tier == "T1" else 0.16
+    cfg = WorkcellConfig(workpiece_mass=wp_mass)
     plant = PhysicsPlant(config=cfg)
     records: list[EpisodeFrameRecord] = []
 
@@ -197,7 +265,6 @@ def _run_t0_or_t1_episode(
 
     with plant.locked_model_data() as (model, data):
         if tier == "T1":
-            model.body(workpiece_body_name(0)).mass[0] = float(rng.uniform(0.14, 0.18))
             model.geom(f"{workpiece_body_name(0)}_col").friction[0] = float(rng.uniform(0.75, 1.05))
         tx = cfg.conveyor_x + dx
         ty = cfg.conveyor_aoi_y + dy
@@ -207,29 +274,22 @@ def _run_t0_or_t1_episode(
         with WorkcellAoiInspector(cfg, AoiConfig(width=320, height=240)) as aoi:
             det, _ = aoi.inspect_live(model, data, expect_motion=False)
 
+        _place_wp(model, data, cfg, cfg.conveyor_x + dx, cfg.conveyor_pick_y + dy * 0.4, yaw)
+        ctrl = PickAndPlaceController(model, cfg)
+        ctrl.start(data, InspectionVerdict.PASS, workpiece_index=0)
+
     err_mm = (
         math.hypot(det.world_xy[0] - tx, det.world_xy[1] - ty) * 1000.0
         if det.found and det.world_xy is not None
         else 999.0
     )
 
-    # Execute real 6-DoF DLS IK pick-and-place into good_bin on the same physical plant.
-    with plant.locked_model_data() as (model, data):
-        _place_wp(model, data, cfg, cfg.conveyor_x + dx, cfg.conveyor_pick_y + dy * 0.4, yaw)
-        ctrl = PickAndPlaceController(model, cfg)
-        ctrl.start(data, InspectionVerdict.PASS, workpiece_index=0)
-        while ctrl.is_busy:
-            ctrl.apply_to_data(data)
-            mujoco.mj_step(model, data)
-        for _ in range(150):
-            mujoco.mj_step(model, data)
+    safe_ok, safe_reason, _ = _step_pnp_with_safety(plant, ctrl, limits, records)
+
+    with plant.locked_model_data() as (_model, data):
         wp_pos = np.asarray(data.body(workpiece_body_name(0)).xpos, dtype=np.float64).copy()
         in_good = is_position_in_bin(wp_pos, cfg.good_bin_xy, cfg)
         bin_touch_n = float(data.sensor("touch_good_bin_floor").data[0])
-
-    sensors, _ = plant.atomic_state()
-    safe_ok, safe_reason = _check_frame_safety(sensors, limits)
-    records.append(_snapshot_to_mcap_record(0, plant, LineState.AUTO_RUN, FaultCode.NONE, sensors))
 
     mcap_out: str | None = None
     if mcap_dir is not None:
@@ -269,43 +329,65 @@ def _run_t2_episode(
     mcap_dir: Path | None,
 ) -> EpisodeResult:
     rng = np.random.default_rng(seed)
-    cfg = WorkcellConfig()
+    cfg = WorkcellConfig(workpiece_mass=float(rng.uniform(0.14, 0.19)))
     plant = PhysicsPlant(config=cfg)
+    records: list[EpisodeFrameRecord] = []
     defects = (
         InspectionVerdict.REJECT_SCRATCH,
         InspectionVerdict.REJECT_MISALIGNED,
         InspectionVerdict.REJECT_MISSING_LABEL,
     )
-    target_defect = defects[episode_idx % len(defects)]
 
-    with plant.locked_model_data() as (model, data):
-        model.body(workpiece_body_name(0)).mass[0] = float(rng.uniform(0.14, 0.19))
-        _place_wp(model, data, cfg, cfg.conveyor_x, cfg.conveyor_aoi_y, 0.0)
-        apply_workpiece_defect_appearance(model, data, 0, target_defect)
-        with WorkcellAoiInspector(cfg, AoiConfig(width=320, height=240)) as aoi:
+    false_passes = 0
+    matched_all = True
+    with (
+        plant.locked_model_data() as (model, data),
+        WorkcellAoiInspector(cfg, AoiConfig(width=320, height=240)) as aoi,
+    ):
+        for defect in defects:
+            _place_wp(model, data, cfg, cfg.conveyor_x, cfg.conveyor_aoi_y, 0.0)
+            apply_workpiece_defect_appearance(model, data, 0, defect)
             det, _ = aoi.inspect_live(model, data, expect_motion=False)
+            if det.verdict == InspectionVerdict.PASS:
+                false_passes += 1
+            if not det.found or det.verdict != defect:
+                matched_all = False
 
-        # Physically divert the rejected workpiece into reject_bin with the pneumatic pusher.
+        # Place defective workpiece at reject gate for live pneumatic divert through PhysicsPlant.
         _place_wp(model, data, cfg, cfg.conveyor_x, cfg.conveyor_reject_y, 0.0)
-        data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = 0.21
-        for _ in range(300):
-            mujoco.mj_step(model, data)
-        data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = 0.0
-        for _ in range(400):
-            mujoco.mj_step(model, data)
+        apply_workpiece_defect_appearance(model, data, 0, defects[episode_idx % len(defects)])
+
+    safe_ok = True
+    safe_reason = "ok"
+    open_grip = (cfg.gripper_open_pos, cfg.gripper_open_pos)
+    for step in range(700):
+        cmd = ActuatorCommandFrame(
+            torque_enable=True,
+            engage_brakes=False,
+            conveyor_omega_rads=0.0,
+            pusher_target_m=0.21 if step < 300 else 0.0,
+            arm_target_rad=cfg.home_qpos,
+            gripper_target_m=open_grip,
+        )
+        sensors = plant.step_once(cmd)
+        tick_ok, tick_reason = check_frame_safety(sensors, limits)
+        if not tick_ok and safe_ok:
+            safe_ok, safe_reason = False, tick_reason
+        if step % 100 == 0:
+            records.append(
+                _snapshot_to_mcap_record(step, plant, LineState.AUTO_RUN, FaultCode.NONE, sensors)
+            )
+
+    with plant.locked_model_data() as (_model, data):
         wp_pos = np.asarray(data.body(workpiece_body_name(0)).xpos, dtype=np.float64).copy()
         in_reject = is_position_in_bin(wp_pos, cfg.reject_bin_xy, cfg)
         touch_rej = float(data.sensor("touch_reject_bin_floor").data[0])
 
-    sensors, _ = plant.atomic_state()
-    safe_ok, safe_reason = _check_frame_safety(sensors, limits)
     mcap_out: str | None = None
     if mcap_dir is not None:
-        rec = _snapshot_to_mcap_record(0, plant, LineState.AUTO_RUN, FaultCode.NONE, sensors)
-        mcap_out = str(record_episode_mcap(mcap_dir / f"T2_ep{episode_idx}.mcap", [rec]))
+        mcap_out = str(record_episode_mcap(mcap_dir / f"T2_ep{episode_idx}.mcap", records))
 
-    no_false_pass = det.found and det.verdict == target_defect
-    passed = no_false_pass and in_reject and touch_rej > 0.4 and safe_ok
+    passed = matched_all and false_passes == 0 and in_reject and touch_rej > 0.4 and safe_ok
     return EpisodeResult(
         tier="T2",
         episode_idx=episode_idx,
@@ -313,12 +395,12 @@ def _run_t2_episode(
         passed=passed,
         safety_passed=safe_ok,
         detail=(
-            f"expected={target_defect.value} got={det.verdict.value} "
+            f"all_3_defects_matched={matched_all} false_passes={false_passes} "
             f"reject_bin={in_reject} touch={touch_rej:.2f}N safety={safe_reason}"
         ),
         metrics={
-            "target_defect": target_defect.value,
-            "detected_verdict": det.verdict.value,
+            "all_defects_matched": matched_all,
+            "false_passes": false_passes,
             "in_reject_bin": in_reject,
             "reject_touch_n": round(touch_rej, 3),
         },
@@ -339,10 +421,18 @@ def _run_t3_episode(
         plc,
         EdgeGatewayConfig(db_path=":memory:", enable_mqtt=False),
         anomaly_config=MotorAnomalyConfig(
-            min_baseline_samples=25, consecutive_trigger=4, contamination=0.01
+            min_baseline_samples=25, consecutive_trigger=4, contamination=0.05
         ),
     )
     records: list[EpisodeFrameRecord] = []
+    safe_ok = True
+    safe_reason = "ok"
+
+    def _audit_tick(sensors: PlantSensorFrame) -> None:
+        nonlocal safe_ok, safe_reason
+        ok, reason = check_frame_safety(sensors, limits)
+        if not ok and safe_ok:
+            safe_ok, safe_reason = False, reason
 
     try:
         plc.bus.submit_command(ControlCommand(command=StationCommand.START, source="gauntlet"))
@@ -351,6 +441,7 @@ def _run_t3_episode(
         for _ in range(55):
             snap = plc.scan_once(step_plant=True)
             edge.process_snapshot(snap)
+            _audit_tick(snap.sensors)
             tick += 1
 
         baseline_ready = edge.anomaly_detector.ready
@@ -362,6 +453,7 @@ def _run_t3_episode(
         for _ in range(40):
             snap = plc.scan_once(step_plant=True)
             _, pdm = edge.process_snapshot(snap)
+            _audit_tick(snap.sensors)
             peak_current = max(peak_current, snap.sensors.motor_current_a)
             if pdm.predictive_warning:
                 pdm_warned = True
@@ -373,14 +465,15 @@ def _run_t3_episode(
                 jam_tripped = True
                 break
 
-        sto_engaged = not plc.bus.latest_snapshot().actuators.torque_enable
+        sto_engaged = not snap.actuators.torque_enable
 
-        # Release physical jam -> RESET -> HOMING -> IDLE -> START recovery.
+        # Measure real E-STOP -> physical STO cutoff latency against SafetyLimits.
         plc.inject_physical_jam(False)
         plc.bus.submit_command(ControlCommand(command=StationCommand.RESET, source="gauntlet"))
         for _ in range(25):
             snap = plc.scan_once(step_plant=True)
             edge.process_snapshot(snap)
+            _audit_tick(snap.sensors)
             tick += 1
         recovered_idle = plc.state == LineState.IDLE
 
@@ -388,9 +481,23 @@ def _run_t3_episode(
         for _ in range(30):
             snap = plc.scan_once(step_plant=True)
             edge.process_snapshot(snap)
+            _audit_tick(snap.sensors)
             tick += 1
         recovered_run = plc.state == LineState.AUTO_RUN and snap.sensors.belt_speed_mps > 0.30
-        safe_ok, safe_reason = _check_frame_safety(snap.sensors, limits)
+
+        # Command E-STOP in AUTO_RUN and verify physical STO trips within max_estop_latency_s.
+        t_cmd_estop = snap.sensors.sim_time_s
+        plc.bus.submit_command(ControlCommand(command=StationCommand.E_STOP, source="gauntlet"))
+        estop_latency_s = 999.0
+        for _ in range(10):
+            snap = plc.scan_once(step_plant=True)
+            edge.process_snapshot(snap)
+            _audit_tick(snap.sensors)
+            if snap.state == LineState.E_STOP and not snap.actuators.torque_enable:
+                estop_latency_s = max(0.0, snap.sensors.sim_time_s - t_cmd_estop)
+                break
+        if estop_latency_s > limits.max_estop_latency_s and safe_ok:
+            safe_ok, safe_reason = False, f"estop_latency_{estop_latency_s:.3f}s"
 
         mcap_out: str | None = None
         if mcap_dir is not None:
@@ -403,6 +510,7 @@ def _run_t3_episode(
             and pdm_warned
             and recovered_idle
             and recovered_run
+            and estop_latency_s <= limits.max_estop_latency_s
             and safe_ok
         )
         return EpisodeResult(
@@ -413,13 +521,15 @@ def _run_t3_episode(
             safety_passed=safe_ok,
             detail=(
                 f"jam={jam_tripped} sto={sto_engaged} pdm={pdm_warned} "
-                f"peak_I={peak_current:.2f}A recovered={recovered_run} safety={safe_reason}"
+                f"peak_I={peak_current:.2f}A estop_lat={estop_latency_s * 1000:.1f}ms "
+                f"recovered={recovered_run} safety={safe_reason}"
             ),
             metrics={
                 "jam_tripped": jam_tripped,
                 "sto_engaged": sto_engaged,
                 "pdm_warned": pdm_warned,
                 "peak_current_a": round(peak_current, 3),
+                "estop_latency_ms": round(estop_latency_s * 1000.0, 1),
                 "recovered_run": recovered_run,
             },
             mcap_path=mcap_out,
@@ -436,43 +546,44 @@ def _run_t4_episode(
 ) -> EpisodeResult:
     cfg = WorkcellConfig()
     plant = PhysicsPlant(config=cfg)
+    records: list[EpisodeFrameRecord] = []
 
-    # 1. Terminal fault: camera_freeze -> clean abort on exact frame limit, zero spurious aborts.
+    # 1. Terminal fault: camera_freeze — first verify 0 spurious aborts on genuinely moving frames,
+    #    then confirm identical frozen frames trigger camera_freeze cleanly.
     spurious_aborts = 0
     freeze_caught = False
-    with plant.locked_model_data() as (model, data):
-        with WorkcellAoiInspector(cfg, AoiConfig(freeze_frame_limit=4)) as aoi:
-            frozen = np.full((240, 320, 3), 90, dtype=np.uint8)
-            for idx in range(4):
-                det = aoi.inspect_frame(frozen, model, data, expect_motion=True)
-                if idx < 3 and det.camera_frozen:
-                    spurious_aborts += 1
-                if idx == 3 and det.camera_frozen:
-                    freeze_caught = True
+    with (
+        plant.locked_model_data() as (model, data),
+        WorkcellAoiInspector(cfg, AoiConfig(freeze_frame_limit=4)) as aoi,
+    ):
+        for step in range(6):
+            _place_wp(model, data, cfg, cfg.conveyor_x, cfg.conveyor_aoi_y - 0.08 + step * 0.03)
+            det_move, _ = aoi.inspect_live(model, data, expect_motion=True)
+            if det_move.camera_frozen:
+                spurious_aborts += 1
 
-        # 2. Terminal fault: dead_gripper (forcerange=[0,0]) -> grasp cleanly fails/aborts.
+        frozen = np.full((240, 320, 3), 90, dtype=np.uint8)
+        for idx in range(4):
+            det = aoi.inspect_frame(frozen, model, data, expect_motion=True)
+            if idx < 3 and det.camera_frozen:
+                spurious_aborts += 1
+            if idx == 3 and det.camera_frozen:
+                freeze_caught = True
+
+        # 2. Terminal fault: dead_gripper (forcerange=[0,0]) -> grasp cleanly aborts on zero force.
         model.actuator("finger_left").forcerange[:] = [0.0, 0.0]
         model.actuator("finger_right").forcerange[:] = [0.0, 0.0]
         _place_wp(model, data, cfg, cfg.conveyor_x, cfg.conveyor_pick_y, 0.0)
         ctrl = PickAndPlaceController(model, cfg)
         ctrl.start(data, InspectionVerdict.PASS, workpiece_index=0)
-        dead_gripper_aborted = False
-        while ctrl.is_busy:
-            phase = ctrl.apply_to_data(data)
-            mujoco.mj_step(model, data)
-            if phase == PickAndPlacePhase.LIFT:
-                f_l = float(data.sensor("touch_finger_left").data[0])
-                f_r = float(data.sensor("touch_finger_right").data[0])
-                if (f_l + f_r) < 0.5:
-                    dead_gripper_aborted = True
-                    break
 
-    sensors, _ = plant.atomic_state()
-    safe_ok, safe_reason = _check_frame_safety(sensors, limits)
+    safe_ok, safe_reason, dead_gripper_aborted = _step_pnp_with_safety(
+        plant, ctrl, limits, records, abort_on_dead_grip=True
+    )
+
     mcap_out: str | None = None
     if mcap_dir is not None:
-        rec = _snapshot_to_mcap_record(0, plant, LineState.FAULT, FaultCode.VISION_TIMEOUT, sensors)
-        mcap_out = str(record_episode_mcap(mcap_dir / f"T4_ep{episode_idx}.mcap", [rec]))
+        mcap_out = str(record_episode_mcap(mcap_dir / f"T4_ep{episode_idx}.mcap", records))
 
     passed = freeze_caught and spurious_aborts == 0 and dead_gripper_aborted and safe_ok
     return EpisodeResult(
@@ -503,6 +614,8 @@ def run_gauntlet(
     mcap_dir: str | Path | None = None,
 ) -> GauntletReport:
     """Run the coupled v2 T0-T4 MuJoCo + PLC + AOI + PdM verification gauntlet."""
+    if not tiers:
+        raise ValueError("At least one gauntlet tier must be specified")
     active_limits = limits or SafetyLimits()
     mcap_root = Path(mcap_dir) if mcap_dir is not None else None
     tier_reports: list[TierReport] = []

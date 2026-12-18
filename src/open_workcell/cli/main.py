@@ -191,9 +191,15 @@ def gauntlet(
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
     """Execute the coupled v2 T0-T4 physics, vision, PdM, and safety verification gauntlet."""
-    from open_workcell.gauntlet import run_gauntlet
+    from open_workcell.gauntlet.runner import ALL_TIERS, run_gauntlet
 
     tier_list = tuple(t.strip().upper() for t in tiers.split(",") if t.strip())
+    if not tier_list or any(t not in ALL_TIERS for t in tier_list):
+        typer.echo(
+            f"Invalid --tiers value '{tiers}'. Valid tiers: {', '.join(ALL_TIERS)}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     report = run_gauntlet(tiers=tier_list, episodes_per_tier=episodes, mcap_dir=mcap_dir)
     if json_output:
         typer.echo(json.dumps(report.to_dict(), indent=2))

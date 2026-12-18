@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/50kthaipat/open-workcell/actions/workflows/ci.yml/badge.svg)](https://github.com/50kthaipat/open-workcell/actions/workflows/ci.yml)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=50kthaipat_open-workcell&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=50kthaipat_open-workcell)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![MuJoCo 4.x](https://img.shields.io/badge/MuJoCo-4.x-0891B2.svg)](https://mujoco.org/)
 
 ![open-workcell live coupled MuJoCo sorting, AOI inspection, and pneumatic reject demo](docs/demo.gif)
@@ -77,10 +77,10 @@ Executed live on the coupled 500 Hz MuJoCo plant + 50 Hz PLC + OpenCV AOI + `Iso
 | Tier | Scenario | Result | Live Measured Telemetry |
 | :--- | :--- | :---: | :--- |
 | **T0** | Nominal AOI localization (`< 3 mm`) + 6-DoF pick-and-place to `good_bin` | **PASS** | `aoi_err=0.00 mm`, `verdict=PASS`, `bin_touch=1.57 N` |
-| **T1** | CRN pose (`±8/15 mm`, `±5°`), mass (`0.14–0.18 kg`), & friction (`0.75–1.05`) jitter | **PASS** | `aoi_err=0.70 mm`, `verdict=PASS`, `bin_touch=1.73 N` |
-| **T2** | Adversarial defects (`SCRATCH`/`MISALIGNED`/`MISSING_LABEL`) + pneumatic divert | **PASS** | `0%` false-pass, `reject_bin=True`, `touch=1.47 N` |
-| **T3** | Physical jam shoe -> current spike -> PdM alert -> `CONVEYOR_JAM` STO -> recovery | **PASS** | `peak_I=24.25 A`, `pdm=True`, `sto=True`, `recovered=True` |
-| **T4** | Terminal faults (`camera_freeze`, `dead_gripper`) -> clean abort, 0 spurious aborts | **PASS** | `camera_freeze_caught=True`, `spurious=0`, `dead_gripper_aborted=True` |
+| **T1** | CRN pose (`±8/15 mm`, `±5°`), mass (`0.14–0.18 kg`), & friction (`0.75–1.05`) jitter | **PASS** | `aoi_err=0.71 mm`, `verdict=PASS`, `bin_touch=1.76 N` |
+| **T2** | All 3 adversarial defects (`SCRATCH`/`MISALIGNED`/`MISSING_LABEL`) + pneumatic divert | **PASS** | `all_3_defects_matched=True`, `false_passes=0`, `touch=1.47 N` |
+| **T3** | Physical jam shoe -> current spike -> PdM alert -> `CONVEYOR_JAM` STO -> recovery | **PASS** | `peak_I=24.25 A`, `pdm=True`, `estop_lat=20.0 ms`, `recovered=True` |
+| **T4** | Terminal faults (`camera_freeze` + moving-frame check, `dead_gripper`) -> clean abort | **PASS** | `camera_freeze_caught=True`, `spurious=0`, `dead_gripper_aborted=True` |
 
 ---
 
@@ -132,7 +132,7 @@ All host ports bind to `127.0.0.1` by default, containers run as non-root `appus
 | :--- | :--- | :--- | :--- |
 | **Modbus TCP** | `:5020` (Unit `1`) | **DI 0–8:** `PE_INFEED/AOI/REJECT/PICK`, `GRIPPER_CONTACT`, `PUSHER_EXT`, `GUARD_OK`, `LIGHT_CURTAIN`, `STO_TORQUE`<br>**IR 0–24:** `STATE`, `FAULT`, `BELT_MMPS`, `TORQUE_CNM`, `CURRENT_MA`, `TEMP_DXC`, `VIB_X100`, `PUSHER_MM`, `TOTAL/GOOD/REJ`, `ARM_JPOS[6]`, `ARM_TRQ[6]`, `OEE_BP`, `ANOMALY_X1000` | **Coils 0–4:** `CONVEYOR_EN`, `PUSHER_CMD`, `GRIPPER_CLOSE`, `ESTOP_CMD` (self-clearing), `FAULT_RESET_PULSE`<br>**HR 0–9:** `STATION_CMD`, `BELT_SPEED_SP_MMPS`, `JOG_JPOS[6]` (mrad i16), `JOG_GRIPPER_UM`, `INJECT_PHYSICAL_FAULT` (`1..5`) |
 | **OPC-UA** | `opc.tcp://127.0.0.1:4840/open-workcell/server/` | `Workcell/{Conveyor,Robot,Safety,OEE}/*` live mirrored variables | Writable nodes (`SpeedSetpointMps`, `RejectPusherCmd`, `InjectPhysicalJam`, `ThermalLoadMultiplier`) + Methods (`SendCommand`, `TriggerEstop`, `ResetSafety`) |
-| **MQTT + WAL** | `127.0.0.1:1883` | `spBv1.0/OpenWorkcell/{NBIRTH,DBIRTH,DDATA,NDEATH}/EdgeNode01/Workcell01` + `open_workcell/v2/{telemetry,events/alarm}` | Subscribes `open_workcell/v2/cmd` & `DCMD`; zero-loss SQLite WAL buffering when offline |
+| **MQTT + WAL** | `127.0.0.1:1883` | Node: `spBv1.0/OpenWorkcell/{NBIRTH,NDEATH}/EdgeNode01`<br>Device: `spBv1.0/OpenWorkcell/{DBIRTH,DDATA}/EdgeNode01/Workcell01`<br>JSON: `open_workcell/v2/{telemetry,events/alarm}` | Subscribes `open_workcell/v2/cmd` & `spBv1.0/OpenWorkcell/DCMD/EdgeNode01/Workcell01`; zero-loss SQLite WAL buffering when offline |
 
 ---
 

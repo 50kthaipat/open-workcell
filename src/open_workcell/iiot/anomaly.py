@@ -10,6 +10,10 @@ from sklearn.ensemble import IsolationForest
 
 from open_workcell.core.models import PlantSensorFrame
 
+# Physically meaningful per-channel minimum scale floors:
+# [motor_temp_c (°C), motor_vibration_mms (mm/s), motor_current_a (A), torque_per_speed (Nm/(m/s))]
+_MIN_CHANNEL_SCALE = np.array([3.0, 0.5, 0.35, 1.5], dtype=np.float64)
+
 
 @dataclass(frozen=True, slots=True)
 class MotorAnomalyConfig:
@@ -89,7 +93,7 @@ class MotorAnomalyDetector:
     def _fit_matrix(self, matrix: NDArray[np.float64]) -> None:
         self._mean = np.mean(matrix, axis=0)
         std = np.std(matrix, axis=0)
-        self._scale = np.where(std > 1e-4, std, 1.0)
+        self._scale = np.maximum(std, _MIN_CHANNEL_SCALE)
         normed = (matrix - self._mean) / self._scale
         model = IsolationForest(
             n_estimators=self._cfg.n_estimators,
