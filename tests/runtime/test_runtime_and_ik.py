@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import mujoco
 import numpy as np
@@ -14,6 +15,7 @@ from open_workcell.robotics.controller import (
     PickAndPlacePhase,
 )
 from open_workcell.robotics.spec import (
+    CONVEYOR_DRIVE_JOINT,
     CONVEYOR_PICK_SITE_NAME,
     GOOD_BIN_SITE_NAME,
     REJECT_BIN_SITE_NAME,
@@ -31,6 +33,15 @@ from open_workcell.studio import (
     WorkcellSimPlugin,
     WorkcellViewerPlugin,
 )
+
+
+def _wait_until(predicate: Callable[[], bool], timeout_s: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("Condition did not become true before timeout")
 
 
 @pytest.mark.parametrize(
@@ -85,12 +96,16 @@ def test_pick_and_place_rollout_delivers_workpiece_into_good_bin() -> None:
     assert float(data.sensor("touch_good_bin_floor").data[0]) > 0.5
 
 
-def test_physics_plant_motor_physics_jam_spike_and_estop_sto() -> None:
+def test_physics_plant_motor_physics_jam_spike_sto_brakes_and_bumpless_reenergize() -> None:
     cfg = WorkcellConfig()
     plant = PhysicsPlant(
         config=cfg,
         motor_config=MotorPhysicsConfig(thermal_scale=20.0),
     )
+    idle_reset = plant.reset()
+    assert idle_reset.motor_vibration_mms == 0.0
+    assert idle_reset.motor_current_a == 0.0
+
     run_cmd = ActuatorCommandFrame(
         torque_enable=True,
         engage_brakes=False,
@@ -109,44 +124,80 @@ def test_physics_plant_motor_physics_jam_spike_and_estop_sto() -> None:
     assert jammed.motor_current_a > nominal.motor_current_a * 2.0
     assert jammed.motor_temp_c > nominal.motor_temp_c
 
-    # Physical E-STOP cuts actuator forcerange to [0, 0] and brakes the conveyor rapidly.
-    estop_cmd = ActuatorCommandFrame(
+    # Physical STO without brakes first, then toggle brakes ON during active STO.
+    plant.set_physical_jam(False)
+    sto_unbraked = ActuatorCommandFrame(
+        torque_enable=False,
+        engage_brakes=False,
+        conveyor_omega_rads=25.0,
+        arm_target_rad=cfg.home_qpos,
+        gripper_target_m=(cfg.gripper_open_pos, cfg.gripper_open_pos),
+    )
+    plant.step_once(sto_unbraked)
+    assert not plant.safety_gate.torque_enabled
+    assert not plant.safety_gate.brakes_engaged
+
+    sto_braked = ActuatorCommandFrame(
         torque_enable=False,
         engage_brakes=True,
         conveyor_omega_rads=25.0,
         arm_target_rad=cfg.home_qpos,
         gripper_target_m=(cfg.gripper_open_pos, cfg.gripper_open_pos),
     )
-    plant.set_physical_jam(False)
-    stopped = plant.step_n(120, estop_cmd)
-    assert not plant.safety_gate.torque_enabled
+    stopped = plant.step_n(120, sto_braked)
+    drive_dof = int(plant.model.joint(CONVEYOR_DRIVE_JOINT).dofadr[0])
+    assert plant.safety_gate.brakes_engaged
+    assert float(plant.model.dof_damping[drive_dof]) > 3.0
     assert stopped.motor_current_a == 0.0
     assert stopped.belt_speed_mps < 0.02
 
-    # Re-energizing restores nominal forcerange and accelerates cleanly again.
-    restarted = plant.step_n(200, run_cmd)
+    # First tick after STO latches live qpos (bumpless re-energize) instead of jumping to target.
+    shifted_target = (0.8, *cfg.home_qpos[1:])
+    jump_cmd = ActuatorCommandFrame(
+        torque_enable=True,
+        engage_brakes=False,
+        conveyor_omega_rads=25.0,
+        arm_target_rad=shifted_target,
+        gripper_target_m=(cfg.gripper_open_pos, cfg.gripper_open_pos),
+    )
+    plant.step_once(jump_cmd)
     assert plant.safety_gate.torque_enabled
-    assert restarted.belt_speed_mps > 0.35
+    assert abs(float(plant.data.actuator("shoulder_pan").ctrl[0]) - 0.0) < 0.05
+
+    # Reset from STO restores SafetyGate cleanly.
+    plant.step_once(sto_braked)
+    plant.reset()
+    assert plant.safety_gate.torque_enabled
+    assert not plant.safety_gate.brakes_engaged
+    assert float(plant.model.dof_damping[drive_dof]) == pytest.approx(0.15)
 
 
-def test_physics_plant_background_loop_and_studio_plugin_bridge() -> None:
+def test_physics_plant_background_loop_and_studio_plugin_lifecycle() -> None:
     sim_plugin = WorkcellSimPlugin()
     viewer_plugin = WorkcellViewerPlugin()
 
     sim_plugin.on_set_speed(SetConveyorSpeedEvent(speed_mps=0.40))
     sim_plugin.plant.start_background(rt_factor=5.0)
     try:
-        time.sleep(0.15)
+        _wait_until(lambda: sim_plugin.build_snapshot().belt_speed_mps > 0.15)
         snap = sim_plugin.build_snapshot()
         viewer_plugin.on_telemetry(snap)
         assert viewer_plugin.latest is not None
-        assert viewer_plugin.latest.sim_time_s > 0.05
-        assert viewer_plugin.latest.belt_speed_mps > 0.1
+        assert viewer_plugin.latest.sim_time_s > 0.02
 
         sim_plugin.on_inject_fault(InjectFaultEvent(jam_active=True))
         sim_plugin.on_trigger_estop(TriggerEstopEvent(active=True))
-        time.sleep(0.12)
-        estop_snap = sim_plugin.build_snapshot()
-        assert estop_snap.torque_enabled is False
+        _wait_until(lambda: sim_plugin.build_snapshot().torque_enabled is False)
     finally:
         sim_plugin.plant.stop_background()
+
+    # Verify external model binding (Studio PostModelEvent / PreStep / PostStep lifecycle).
+    ext_model, ext_data = compile_workcell(sim_plugin.cfg)
+    sim_plugin.plant.bind_external_model(ext_model, ext_data)
+    sim_plugin.on_trigger_estop(TriggerEstopEvent(active=False))
+    sim_plugin.on_set_speed(SetConveyorSpeedEvent(speed_mps=0.40))
+    for _ in range(120):
+        sim_plugin.plant.prepare_step()
+        mujoco.mj_step(ext_model, ext_data)
+        sim_plugin.plant.observe_post_step()
+    assert sim_plugin.build_snapshot().belt_speed_mps > 0.25

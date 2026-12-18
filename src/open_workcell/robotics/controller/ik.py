@@ -151,6 +151,46 @@ class DampedLeastSquaresIK:
         mujoco.mju_quat2Vel(err_rot, err_quat, 1.0)
         return float(np.linalg.norm(err_rot))
 
+    def _dls_step(
+        self,
+        q: NDArray[np.float64],
+        tgt_pos: NDArray[np.float64],
+        tgt_mat_3: NDArray[np.float64] | None,
+        jacp: NDArray[np.float64],
+        jacr: NDArray[np.float64],
+    ) -> tuple[NDArray[np.float64], float, float, bool]:
+        cfg = self._config
+        cur_pos, cur_mat = self._evaluate_site(q)
+        err_pos = tgt_pos - cur_pos
+        pos_err = float(np.linalg.norm(err_pos))
+
+        mujoco.mj_jacSite(self._model, self._scratch, jacp, jacr, self._site_id)
+        j_pos = jacp[:, self._dof_indices]
+
+        if tgt_mat_3 is not None:
+            err_quat = np.zeros(4, dtype=np.float64)
+            err_rot = np.zeros(3, dtype=np.float64)
+            rot_err = self._world_rot_error(cur_mat, tgt_mat_3, err_quat, err_rot)
+            if pos_err <= cfg.pos_tol_m and rot_err <= cfg.rot_tol_rad:
+                return q, pos_err, rot_err, True
+            j_rot = jacr[:, self._dof_indices]
+            jac = np.vstack([j_pos, cfg.rot_weight * j_rot])
+            err = np.concatenate([err_pos, cfg.rot_weight * err_rot])
+        else:
+            rot_err = 0.0
+            if pos_err <= cfg.pos_tol_m:
+                return q, pos_err, rot_err, True
+            jac = j_pos
+            err = err_pos
+
+        reg = (cfg.damping**2) * np.eye(jac.shape[0], dtype=np.float64)
+        dq = jac.T @ np.linalg.solve(jac @ jac.T + reg, err)
+        dq_norm = float(np.linalg.norm(dq))
+        if dq_norm > cfg.max_step_rad:
+            dq = dq * (cfg.max_step_rad / dq_norm)
+        q_next = np.clip(q + cfg.step_scale * dq, self._q_min, self._q_max)
+        return q_next, pos_err, rot_err, False
+
     def solve(
         self,
         target_pos: NDArray[np.float64],
@@ -165,51 +205,25 @@ class DampedLeastSquaresIK:
             else None
         )
         q = self._prepare_seed(tgt_pos, target_mat, q_init)
-
         jacp = np.zeros((3, int(self._model.nv)), dtype=np.float64)
         jacr = np.zeros((3, int(self._model.nv)), dtype=np.float64)
-        err_quat = np.zeros(4, dtype=np.float64)
-        err_rot = np.zeros(3, dtype=np.float64)
 
-        pos_err = float("inf")
-        rot_err = 0.0
         iters = 0
-
         for iteration in range(1, cfg.max_iterations + 1):
             iters = iteration
-            cur_pos, cur_mat = self._evaluate_site(q)
-            err_pos = tgt_pos - cur_pos
-            pos_err = float(np.linalg.norm(err_pos))
-
-            mujoco.mj_jacSite(self._model, self._scratch, jacp, jacr, self._site_id)
-            j_pos = jacp[:, self._dof_indices]
-
-            if tgt_mat_3 is not None:
-                rot_err = self._world_rot_error(cur_mat, tgt_mat_3, err_quat, err_rot)
-                if pos_err <= cfg.pos_tol_m and rot_err <= cfg.rot_tol_rad:
-                    break
-                j_rot = jacr[:, self._dof_indices]
-                jac = np.vstack([j_pos, cfg.rot_weight * j_rot])
-                err = np.concatenate([err_pos, cfg.rot_weight * err_rot])
-            else:
-                if pos_err <= cfg.pos_tol_m:
-                    break
-                jac = j_pos
-                err = err_pos
-
-            reg = (cfg.damping**2) * np.eye(jac.shape[0], dtype=np.float64)
-            dq = jac.T @ np.linalg.solve(jac @ jac.T + reg, err)
-            dq_norm = float(np.linalg.norm(dq))
-            if dq_norm > cfg.max_step_rad:
-                dq = dq * (cfg.max_step_rad / dq_norm)
-            q = np.clip(q + cfg.step_scale * dq, self._q_min, self._q_max)
+            q, _, _, done = self._dls_step(q, tgt_pos, tgt_mat_3, jacp, jacr)
+            if done:
+                break
 
         cur_pos, cur_mat = self._evaluate_site(q)
         pos_err = float(np.linalg.norm(tgt_pos - cur_pos))
         if tgt_mat_3 is not None:
+            err_quat = np.zeros(4, dtype=np.float64)
+            err_rot = np.zeros(3, dtype=np.float64)
             rot_err = self._world_rot_error(cur_mat, tgt_mat_3, err_quat, err_rot)
             converged = pos_err <= cfg.pos_tol_m and rot_err <= cfg.rot_tol_rad
         else:
+            rot_err = 0.0
             converged = pos_err <= cfg.pos_tol_m
 
         return IKResult(
@@ -230,7 +244,6 @@ class PickAndPlaceController:
         workcell_config: WorkcellConfig | None = None,
         ik_solver: DampedLeastSquaresIK | None = None,
     ) -> None:
-        self._model = model
         self._wc_cfg = workcell_config or WorkcellConfig()
         self._ik = ik_solver or DampedLeastSquaresIK(model)
         self._phase = PickAndPlacePhase.IDLE
@@ -258,9 +271,10 @@ class PickAndPlaceController:
         self, pos: NDArray[np.float64], q_seed: NDArray[np.float64]
     ) -> NDArray[np.float64]:
         res = self._ik.solve(pos, target_mat=TOP_DOWN_ROTATION, q_init=q_seed)
-        if res.pos_err_m > 0.005:
+        if res.pos_err_m > 0.005 or res.rot_err_rad > 0.05:
             raise RuntimeError(
-                f"IK failed to reach waypoint {pos.tolist()}: pos_err={res.pos_err_m:.4f} m"
+                f"IK failed to reach waypoint {pos.tolist()}: "
+                f"pos_err={res.pos_err_m:.4f} m, rot_err={res.rot_err_rad:.4f} rad"
             )
         return res.qpos
 

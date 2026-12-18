@@ -43,10 +43,63 @@ class SafetyGate:
             *(int(model.actuator(n).id) for n in ARM_JOINT_NAMES),
         ]
         self._torque_enabled = True
+        self._brakes_engaged = False
 
     @property
     def torque_enabled(self) -> bool:
         return self._torque_enabled
+
+    @property
+    def brakes_engaged(self) -> bool:
+        return self._brakes_engaged
+
+    def reset(self) -> None:
+        """Restore nominal actuator limits and joint damping on plant reset."""
+        self._model.actuator_forcerange[:] = self._nominal_forcerange
+        self._model.dof_damping[:] = self._nominal_damping
+        self._torque_enabled = True
+        self._brakes_engaged = False
+
+    def _set_brakes(self, engage: bool) -> None:
+        if engage == self._brakes_engaged:
+            return
+        if engage:
+            for dof in self._arm_dofs:
+                self._model.dof_damping[dof] = self._nominal_damping[dof] * 40.0
+            self._model.dof_damping[self._drive_dof] = self._nominal_damping[self._drive_dof] * 25.0
+        else:
+            self._model.dof_damping[:] = self._nominal_damping
+        self._brakes_engaged = engage
+
+    def _apply_sto(
+        self,
+        data: mujoco.MjData,
+        engage_brakes: bool,
+        jam_shoe_target_m: float,
+    ) -> None:
+        if self._torque_enabled:
+            for act_id in self._sto_act_ids:
+                self._model.actuator_forcerange[act_id] = [0.0, 0.0]
+            # Latch current gripper ctrl once on STO entry to preserve clamping force without drift.
+            for f_name in GRIPPER_JOINT_NAMES:
+                data.actuator(f_name).ctrl[0] = float(data.actuator(f_name).ctrl[0])
+            self._torque_enabled = False
+        self._set_brakes(engage_brakes)
+        data.actuator(CONVEYOR_DRIVE_ACTUATOR).ctrl[0] = 0.0
+        data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = 0.0
+        data.actuator(JAM_SHOE_ACTUATOR).ctrl[0] = jam_shoe_target_m
+
+    def _reenergize_bumpless(self, data: mujoco.MjData, jam_shoe_target_m: float) -> None:
+        self._model.actuator_forcerange[:] = self._nominal_forcerange
+        self._set_brakes(False)
+        for name in ARM_JOINT_NAMES:
+            data.actuator(name).ctrl[0] = float(data.joint(name).qpos[0])
+        data.actuator(CONVEYOR_DRIVE_ACTUATOR).ctrl[0] = 0.0
+        data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = float(
+            data.joint(REJECT_PUSHER_JOINT).qpos[0]
+        )
+        data.actuator(JAM_SHOE_ACTUATOR).ctrl[0] = jam_shoe_target_m
+        self._torque_enabled = True
 
     def apply(
         self,
@@ -56,32 +109,15 @@ class SafetyGate:
         jam_shoe_target_m: float = 0.0,
     ) -> None:
         if not cmd.torque_enable:
-            if self._torque_enabled:
-                for act_id in self._sto_act_ids:
-                    self._model.actuator_forcerange[act_id] = [0.0, 0.0]
-                if cmd.engage_brakes:
-                    for dof in self._arm_dofs:
-                        self._model.dof_damping[dof] = self._nominal_damping[dof] * 40.0
-                    self._model.dof_damping[self._drive_dof] = (
-                        self._nominal_damping[self._drive_dof] * 25.0
-                    )
-                self._torque_enabled = False
-            data.actuator(CONVEYOR_DRIVE_ACTUATOR).ctrl[0] = 0.0
-            data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = 0.0
-            # Hold current gripper jaw opening mechanically on STO.
-            for f_name in GRIPPER_JOINT_NAMES:
-                data.actuator(f_name).ctrl[0] = float(data.joint(f_name).qpos[0])
-            data.actuator(JAM_SHOE_ACTUATOR).ctrl[0] = jam_shoe_target_m
+            self._apply_sto(data, cmd.engage_brakes, jam_shoe_target_m)
             return
 
         if not self._torque_enabled:
-            self._model.actuator_forcerange[:] = self._nominal_forcerange
-            self._model.dof_damping[:] = self._nominal_damping
-            # Latch current joint positions on re-energize to prevent torque step impulses.
-            for name in ARM_JOINT_NAMES:
-                data.actuator(name).ctrl[0] = float(data.joint(name).qpos[0])
-            self._torque_enabled = True
+            # First tick after STO latches live qpos to prevent step-torque impulses.
+            self._reenergize_bumpless(data, jam_shoe_target_m)
+            return
 
+        self._set_brakes(cmd.engage_brakes)
         data.actuator(CONVEYOR_DRIVE_ACTUATOR).ctrl[0] = cmd.conveyor_omega_rads
         data.actuator(REJECT_PUSHER_ACTUATOR).ctrl[0] = cmd.pusher_target_m
         data.actuator(JAM_SHOE_ACTUATOR).ctrl[0] = jam_shoe_target_m
@@ -108,22 +144,42 @@ class PhysicsPlant:
         self.motor = MotorPhysicsModel(motor_config)
 
         self._lock = threading.Lock()
+        self._thread_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._jam_shoe_target_m = 0.0
         self._thermal_load_multiplier = 1.0
-        self._running = False
         self._thread: threading.Thread | None = None
         self._step_count = 0
 
+    @property
+    def step_count(self) -> int:
+        with self._lock:
+            return self._step_count
+
+    def bind_external_model(self, model: mujoco.MjModel, data: mujoco.MjData) -> PlantSensorFrame:
+        """Bind to an externally owned (model, data) pair such as MuJoCo Studio's live scene."""
+        with self._lock:
+            self.model = model
+            self.data = data
+            self.safety_gate = SafetyGate(self.model)
+            reset_workcell_to_home(self.model, self.data, self.cfg)
+            self.motor.reset()
+            self._step_count = 0
+            frame = self._read_sensors_locked(energized=False, dt_s=0.0)
+            self.bus.publish_sensors(frame)
+            return frame
+
     def reset(self) -> PlantSensorFrame:
         with self._lock:
+            self.safety_gate.reset()
             reset_workcell_to_home(self.model, self.data, self.cfg)
             self.motor.reset()
             self._jam_shoe_target_m = 0.0
             self._thermal_load_multiplier = 1.0
             self._step_count = 0
-            frame = self._read_sensors_locked(energized=False, dt_s=self.cfg.timestep)
-        self.bus.publish_sensors(frame)
-        return frame
+            frame = self._read_sensors_locked(energized=False, dt_s=0.0)
+            self.bus.publish_sensors(frame)
+            return frame
 
     def set_physical_jam(self, active: bool) -> None:
         with self._lock:
@@ -132,6 +188,28 @@ class PhysicsPlant:
     def set_thermal_load_multiplier(self, multiplier: float) -> None:
         with self._lock:
             self._thermal_load_multiplier = max(1.0, float(multiplier))
+
+    def prepare_step(self, cmd: ActuatorCommandFrame | None = None) -> None:
+        """Apply SafetyGate controls prior to an externally driven mj_step (e.g., Studio)."""
+        active_cmd = cmd or self.bus.latest_actuators()
+        with self._lock:
+            self.safety_gate.apply(
+                self.data,
+                active_cmd,
+                jam_shoe_target_m=self._jam_shoe_target_m,
+            )
+
+    def observe_post_step(self, cmd: ActuatorCommandFrame | None = None) -> PlantSensorFrame:
+        """Read sensors after an externally driven mj_step and publish atomically to bus."""
+        active_cmd = cmd or self.bus.latest_actuators()
+        with self._lock:
+            self._step_count += 1
+            frame = self._read_sensors_locked(
+                energized=active_cmd.torque_enable and self.safety_gate.torque_enabled,
+                dt_s=self.cfg.timestep,
+            )
+            self.bus.publish_sensors(frame)
+            return frame
 
     def step_once(self, cmd: ActuatorCommandFrame | None = None) -> PlantSensorFrame:
         """Advance physics by one 2 ms step with SafetyGate enforcement and publish sensors."""
@@ -145,17 +223,22 @@ class PhysicsPlant:
             mujoco.mj_step(self.model, self.data)
             self._step_count += 1
             frame = self._read_sensors_locked(
-                energized=active_cmd.torque_enable,
+                energized=active_cmd.torque_enable and self.safety_gate.torque_enabled,
                 dt_s=self.cfg.timestep,
             )
-        self.bus.publish_sensors(frame)
-        return frame
+            self.bus.publish_sensors(frame)
+            return frame
 
     def step_n(self, steps: int, cmd: ActuatorCommandFrame | None = None) -> PlantSensorFrame:
         frame = self.bus.latest_sensors()
         for _ in range(steps):
             frame = self.step_once(cmd)
         return frame
+
+    def atomic_state(self) -> tuple[PlantSensorFrame, bool]:
+        """Return (latest_sensors, torque_enabled) consistently under the plant lock."""
+        with self._lock:
+            return self.bus.latest_sensors(), self.safety_gate.torque_enabled
 
     def _has_unexpected_arm_contact(self) -> bool:
         for idx in range(int(self.data.ncon)):
@@ -222,27 +305,31 @@ class PhysicsPlant:
         )
 
     def start_background(self, *, rt_factor: float = 1.0) -> None:
-        if self._running:
-            return
-        self._running = True
+        with self._thread_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
 
-        def _loop() -> None:
-            dt = self.cfg.timestep / max(0.05, rt_factor)
-            next_tick = time.perf_counter()
-            while self._running:
-                self.step_once()
-                next_tick += dt
-                sleep_s = next_tick - time.perf_counter()
-                if sleep_s > 0.0:
-                    time.sleep(sleep_s)
-                else:
-                    next_tick = time.perf_counter()
+            def _loop() -> None:
+                dt = self.cfg.timestep / max(0.05, rt_factor)
+                next_tick = time.perf_counter()
+                while not self._stop_event.is_set():
+                    self.step_once()
+                    next_tick += dt
+                    sleep_s = next_tick - time.perf_counter()
+                    if sleep_s > 0.0:
+                        self._stop_event.wait(timeout=sleep_s)
+                    else:
+                        next_tick = time.perf_counter()
 
-        self._thread = threading.Thread(target=_loop, name="PhysicsPlantThread", daemon=True)
-        self._thread.start()
+            self._thread = threading.Thread(target=_loop, name="PhysicsPlantThread", daemon=True)
+            self._thread.start()
 
-    def stop_background(self) -> None:
-        self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+    def stop_background(self, timeout_s: float = 2.0) -> None:
+        with self._thread_lock:
+            self._stop_event.set()
+            thread = self._thread
+            if thread is not None:
+                thread.join(timeout=timeout_s)
+                if not thread.is_alive():
+                    self._thread = None
